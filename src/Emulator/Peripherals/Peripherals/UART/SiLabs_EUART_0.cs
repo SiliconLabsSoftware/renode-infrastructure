@@ -82,34 +82,40 @@ namespace Antmicro.Renode.Peripherals.UART
 
         public override void WriteChar(byte value)
         {
-            if(BufferState == BufferState.Full)
+            machine.ClockSource.ExecuteInLock(delegate
             {
-                rxOverflowInterrupt.Value = true;
-                UpdateInterrupts();
-                this.Log(LogLevel.Warning, "RX buffer is full. Dropping incoming byte (0x{0:X})", value);
-                return;
-            }
-            base.WriteChar(value);
-            this.Log(LogLevel.Noisy, " Character (0x{0:X}) has been written!", value);
+                if(BufferState == BufferState.Full)
+                {
+                    rxOverflowInterrupt.Value = true;
+                    UpdateInterrupts();
+                    this.Log(LogLevel.Warning, "RX buffer is full. Dropping incoming byte (0x{0:X})", value);
+                    return;
+                }
+                base.WriteChar(value);
+                this.Log(LogLevel.Noisy, " Character (0x{0:X}) has been written!", value);
+            });
         }
 
         public override void Reset()
         {
-            base.Reset();
-            isEnabled = false;
-            txWakeupCleared = false;
-            rxInProgress = false;
-            syncBusy = false;
-            spiSlaveDevice = null;
-            deferredActionsMask = 0;
-            deferTimer.Enabled = false;
-            RxFifoLevel.Set(false);
-            TxFifoLevel.Set(false);
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                base.Reset();
+                isEnabled = false;
+                txWakeupCleared = false;
+                rxInProgress = false;
+                syncBusy = false;
+                spiSlaveDevice = null;
+                deferredActionsMask = 0;
+                deferTimer.Enabled = false;
+                RxFifoLevel.Set(false);
+                TxFifoLevel.Set(false);
 
-            registersCollection.Reset();
-            UpdateInterrupts();
-            UpdateEm1pRequest();
-            ScheduleDeferredAction(DeferredAction.ResetTxSignals);
+                registersCollection.Reset();
+                UpdateInterrupts();
+                UpdateEm1pRequest();
+                ScheduleDeferredAction(DeferredAction.ResetTxSignals);
+            });
         }
 
         public uint ReadDoubleWord(long offset)
@@ -310,9 +316,13 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private byte ReadBuffer()
         {
-            byte character;
-            var result = TryGetCharacter(out character) ? character : (byte)0;
-            UpdateEm1pRequest();
+            byte result = 0;
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                byte character;
+                result = TryGetCharacter(out character) ? character : (byte)0;
+                UpdateEm1pRequest();
+            });
             return result;
         }
 

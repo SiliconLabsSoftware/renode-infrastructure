@@ -100,41 +100,47 @@ namespace Antmicro.Renode.Peripherals.UART
 
         public override void WriteChar(byte value)
         {
-            if(BufferState == BufferState.Full)
+            machine.ClockSource.ExecuteInLock(delegate
             {
-                rxOverflowInterrupt.Value = true;
-                UpdateInterrupts();
-                this.Log(LogLevel.Warning, "RX buffer is full. Dropping incoming byte (0x{0:X})", value);
-                return;
-            }
-            TriggerCompareTimerStopEvent(TimeCompareStopSource.RxActive);
-            base.WriteChar(value);
+                if(BufferState == BufferState.Full)
+                {
+                    rxOverflowInterrupt.Value = true;
+                    UpdateInterrupts();
+                    this.Log(LogLevel.Warning, "RX buffer is full. Dropping incoming byte (0x{0:X})", value);
+                    return;
+                }
+                TriggerCompareTimerStopEvent(TimeCompareStopSource.RxActive);
+                base.WriteChar(value);
+            });
         }
 
         public override void Reset()
         {
-            base.Reset();
-            isEnabled = false;
-            spiSlaveDevice = null;
-            startIndex = 0xFF;
-            rxInProgress = false;
-            compareTimer.Enabled = false;
-            compareTimerSuspended = false;
-            deferTimer.Enabled = false;
-            deferredActionsMask = 0;
-            RxDataAvailableRequest.Set(false);
-            RxDataAvailableSingleRequest.Set(false);
-            TxBufferLowRequest.Set(false);
-            TxBufferLowSingleRequest.Set(false);
-            TxEmptyRequest.Set(false);
-            RxDataAvailableRightRequest.Set(false);
-            RxDataAvailableRightSingleRequest.Set(false);
-            RxDataAvailableGpioSignal.Set(false);
-            TxBufferLowRightRequest.Set(false);
-            TxBufferLowRightSingleRequest.Set(false);
-            registersCollection.Reset();
-            UpdateInterrupts();
-            ScheduleDeferredAction(DeferredAction.ResetTxSignals);
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                base.Reset();
+                isEnabled = false;
+                spiSlaveDevice = null;
+                startIndex = 0xFF;
+                rxInProgress = false;
+                compareTimer.Enabled = false;
+                compareTimerSuspended = false;
+                deferTimer.Enabled = false;
+                deferredActionsMask = 0;
+                RxDataAvailableRequest.Set(false);
+                RxDataAvailableSingleRequest.Set(false);
+                TxBufferLowRequest.Set(false);
+                TxBufferLowSingleRequest.Set(false);
+                TxEmptyRequest.Set(false);
+                RxDataAvailableRightRequest.Set(false);
+                RxDataAvailableRightSingleRequest.Set(false);
+                RxDataAvailableGpioSignal.Set(false);
+                TxBufferLowRightRequest.Set(false);
+                TxBufferLowRightSingleRequest.Set(false);
+                registersCollection.Reset();
+                UpdateInterrupts();
+                ScheduleDeferredAction(DeferredAction.ResetTxSignals);
+            });
         }
 
         public BufferState BufferState
@@ -416,17 +422,22 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private byte ReadBuffer()
         {
-            byte character;
-            if(TryGetCharacter(out character))
+            byte result = 0;
+            machine.ClockSource.ExecuteInLock(delegate
             {
-                return character;
-            }
-            else
-            {
-                rxUnderflowInterrupt.Value = true;
-                UpdateInterrupts();
-                return (byte)0;
-            }
+                byte character;
+                if(TryGetCharacter(out character))
+                {
+                    result = character;
+                }
+                else
+                {
+                    rxUnderflowInterrupt.Value = true;
+                    UpdateInterrupts();
+                    result = (byte)0;
+                }
+            });
+            return result;
         }
 
         private void ScheduleDeferredAction(DeferredAction action)
