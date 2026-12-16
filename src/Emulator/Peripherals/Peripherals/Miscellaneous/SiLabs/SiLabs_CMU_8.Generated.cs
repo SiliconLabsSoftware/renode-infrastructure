@@ -114,7 +114,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             FSRCOLV = 9, // FSRCO LV output is clocking CLKOUTHIDDEN
             FSRCOLVBC = 10, // FSRCO LV bias controller output is clocking CLKOUTHIDDEN
             FSRCOHV = 11, // FSRCO HV output is clocking CLKOUTHIDDEN
-            PFMOSC = 12, // PFMOSC output is clocking CLKOUTHIDDEN. No PFMOSC in Rainier. tied zero
+            PFMOSC = 12, // PFMOSC output is clocking CLKOUTHIDDEN. No PFMOSC in this part. tied zero
             HFRCOEM23 = 13, // HFRCOEM23 output is clocking CLKOUTHIDDEN
             HFRCODPLLQ = 14, // HFRCODPLL qual output (retime input) is clocking CLKOUTHIDDEN
             HFRCODPLL = 15, // HFRCODPLL raw output is clocking CLKOUTHIDDEN
@@ -146,7 +146,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             ULFRCO = 9, // ULFRCO is clocking up-counter
             HFRCOLPW = 10, // HFRCOLPW is clocking up-counter
             SOCPLL = 11, // SOCPLL is clocking up-counter
-            PFMOSC = 12, // PFMOSC is clocking up-counter. No PFMOSC for Rainier. Tie zero
+            PFMOSC = 12, // PFMOSC is clocking up-counter. No PFMOSC for this part. Tie zero
             BIASOSC = 13, // BIASOSC is clocking up-counter
             HFRCOSE = 14, // HFRCOSE is clocking up-counter
             TEMPOSC = 15, // TEMPOSC is clocking up-counter
@@ -168,7 +168,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             ULFRCO = 9, // ULFRCO is clocking down-counter
             HFRCOLPW = 10, // HFRCOLPW is clocking down-counter
             SOCPLL = 11, // SOCPLL is clocking down-counter
-            PFMOSC = 12, // PFMOSC is clocking down-counter. No PFMOSC in Rainier. Tie Zero
+            PFMOSC = 12, // PFMOSC is clocking down-counter. No PFMOSC in this part. Tie Zero
             BIASOSC = 13, // BIASOSC is clocking down-counter
             HFRCOSE = 14, // HFRCOSE is clocking down-counter
             TEMPOSC = 15, // TEMPOSC is clocking down-counter

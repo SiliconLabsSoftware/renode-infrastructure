@@ -7,6 +7,8 @@
 
 using System;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
 
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Utilities;
@@ -131,6 +133,11 @@ public abstract partial class ARM_EthosBase
         return (long)(((Int128)acc + rounding) >> shift);
     }
 
+    protected static (long Minimum, long Maximum) GetActivationRange(int byteLength, bool signed)
+    {
+        return (signed ? -(1L << (8 * byteLength - 1)) : 0, (1L << (8 * byteLength - (signed ? 1 : 0))) - 1);
+    }
+
     // Decode the activation type of an xFM precision register.
     protected (bool Signed, int ByteLength) DecodeActivationType(ushort precision, bool isOfm)
     {
@@ -145,6 +152,17 @@ public abstract partial class ARM_EthosBase
             _ => 0,
         };
         return (signed, byteLength);
+    }
+
+    protected (int X, int Y) GetKernelStrides()
+    {
+        var kernelStrideXBottomBits = BitHelper.GetValue(CommonRegisters.KernelStride, 0, 1);
+        var kernelStrideYBottomBits = BitHelper.GetValue(CommonRegisters.KernelStride, 1, 1);
+        var kernelStrideXTopBits = BitHelper.GetValue(CommonRegisters.KernelStride, 6, 2);
+        var kernelStrideYTopBits = BitHelper.GetValue(CommonRegisters.KernelStride, 9, 2);
+        var kernelStrideX = (kernelStrideXTopBits << 1 | kernelStrideXBottomBits) + 1;
+        var kernelStrideY = (kernelStrideYTopBits << 1 | kernelStrideYBottomBits) + 1;
+        return (kernelStrideX, kernelStrideY);
     }
 
     protected ushort GetPrecision(FeatureMap map)
@@ -316,7 +334,175 @@ public abstract partial class ARM_EthosBase
         return (signed, byteLength);
     }
 
+    protected bool TryRescale(long accumulator, RescaleMode mode, out long result, int validCount = 0, int channel = -1, bool saturateToInt32 = false)
+    {
+        long scale;
+        int shift;
+        result = 0;
+
+        if(mode == RescaleMode.None)
+        {
+            result = accumulator;
+            return true;
+        }
+
+        if(mode == RescaleMode.AveragePool)
+        {
+            if(validCount < 1 || validCount > 64)
+            {
+                this.Log(LogLevel.Error, "Invalid average pool count: {0}", validCount);
+                return false;
+            }
+
+            var k = 32 - BitOperations.LeadingZeroCount((uint)(validCount - 1));
+            var numerator = ((1L << AveragePoolReciprocalBits) + 1) << k;
+            scale = numerator / validCount;
+            shift = AveragePoolReciprocalBits + k;
+        }
+        else if(((CommonRegisters.OfmPrecision >> 8) & 1) == 0)
+        {
+            if(mode == RescaleMode.Global)
+            {
+                this.Log(LogLevel.Error, "Global rescale mode set while per channel scaling is chosen");
+                return false;
+            }
+
+            if(channel == -1)
+            {
+                this.Log(LogLevel.Error, "Invalid channel: {0}", channel);
+                return false;
+            }
+
+            if(scaleStream == null)
+            {
+                this.Log(LogLevel.Error, "Scale/shift stream not initialized");
+                return false;
+            }
+
+            if(!TryGetAccumulatorBits(out var accumulatorBits))
+            {
+                return false;
+            }
+            accumulator = Accumulate(accumulator, biasStream[channel], accumulatorBits);
+
+            scale = scaleStream[channel];
+            shift = shiftStream[channel];
+        }
+        else
+        {
+            scale = CommonRegisters.OfmScale;
+            shift = CommonRegisters.OfmScaleShift;
+        }
+
+        if(!TryGetRoundingMode(FeatureMap.Ofm, out var roundingMode, out var doubleRounding))
+        {
+            this.ErrorLog("Reserved OFM rounding mode");
+            return false;
+        }
+
+        try
+        {
+            // The product must fit int64.
+            var product = mode == RescaleMode.ShiftOnly ? accumulator : checked(accumulator * scale);
+            result = RoundedShiftRight(product, shift, roundingMode.Value, doubleRounding);
+            if(saturateToInt32)
+            {
+                result = Math.Clamp(result, int.MinValue, int.MaxValue);
+            }
+            return true;
+        }
+        catch(OverflowException)
+        {
+            this.ErrorLog("Scaling product exceeds the signed 64-bit range");
+            return false;
+        }
+    }
+
+    // U85 TRM write_accumulator: rescale, then activation stage.
+    protected bool WriteAccumulator(FeatureMapTiles? tiles, int row, int column, int channel, long accumulator, RescaleMode rescaleMode, FusedActivation activation, int validCount = 0)
+    {
+        if(!TryRescale(accumulator, rescaleMode, out var outputValue, validCount, channel))
+        {
+            return false;
+        }
+        outputValue = ActivationStage(outputValue, activation);
+        return WriteFeatureMapValue(tiles, row, column, channel, outputValue);
+    }
+
+    // Read an element of a 2x2-upscaled IFM. U85 TRM read_ifm: upscaled coordinates are
+    // divided by two and inserted zero pixels read as zero.
+    protected long GetUpscaledIfmValue(FeatureMapTiles tiles, long row, long column, long channel, IfmUpscaleMode upscale)
+    {
+        if(upscale == IfmUpscaleMode.InsertZeros && ((row | column) & 1) != 0)
+        {
+            return 0;
+        }
+        if(upscale != IfmUpscaleMode.None)
+        {
+            row >>= 1;
+            column >>= 1;
+        }
+        return GetFeatureMapValue(tiles, row, column, channel);
+    }
+
+    protected virtual long[]? DecodeInputForReuseIfBeneficial(FeatureMapTiles tiles, double estimatedReads)
+    {
+        // Optimization for reusing one input decoding many times
+        return null;
+    }
+
     protected int GetElementByteLength(FeatureMap map) => GetElementType(map).ByteLength;
+
+    protected abstract (int Top, int Left, int Bottom, int Right) GetIfmPadding();
+
+    protected abstract bool TryGetAccumulatorBits(out int accumulatorBits);
+
+    protected abstract bool TryGetRoundingMode(FeatureMap map, [NotNullWhen(true)] out RoundingMode? mode, out int doubleRounding);
+
+    protected abstract bool TryPrepareActivation([NotNullWhen(true)] out FusedActivation? activation);
+
+    protected abstract long ActivationStage(long value, FusedActivation activation);
+
+    protected abstract bool TryReadFeatureMap(FeatureMap map, long width, long height, long depth, [NotNullWhen(true)] out FeatureMapTiles? tiles);
+
+    protected abstract bool WriteFeatureMap(FeatureMapTiles tiles);
+
+    protected abstract long GetFeatureMapValue(FeatureMapTiles tiles, long row, long column, long channel);
+
+    protected abstract bool WriteFeatureMapValue(FeatureMapTiles? tiles, long row, long column, long channel, long value);
+
+    // U85 NPU_SET_ACC_FORMAT: acc_input [5:4] reset, keep, ifm2
+    // U55 does not use different input formats
+    protected abstract bool TryGetAccumulatorInputType(out AccumulatorInput accumulatorInput);
+
+    // U55: 31 (Vela pooling scale); U85: 30 (TRM rescale).
+    protected abstract int AveragePoolReciprocalBits { get; }
+
+    protected class FusedActivation
+    {
+        // OFM zero point and ACTIVATION_MIN/MAX clip bounds.
+        public long OutputZeroPoint;
+        public long ClipMinimum;
+        public long ClipMaximum;
+    }
+
+    // Tile 0/1/2/3 are the top-left, top-right, bottom-left and bottom-right tiles.
+    protected class FeatureMapTiles
+    {
+        public (int Tile, long Row, long Column) GetTileCoordinates(long row, long column)
+            => SelectTile2x2(row, column, Width0, Height0, Height1);
+
+        public FeatureMap Map;
+        public long Width;
+        public long Height;
+        public long Depth;
+        public long Width0;
+        public long Height0;
+        public long Height1;
+        public readonly ulong[] Addresses = new ulong[4];
+        public readonly long[] BufferOffsets = new long[4];
+        public readonly byte[][] Buffers = new byte[4][];
+    }
 
     protected enum FeatureMap
     {
@@ -348,5 +534,41 @@ public abstract partial class ARM_EthosBase
     {
         NHWC = 0,
         NHCWB16 = 1,
+    }
+
+    protected enum IfmActivationPrecision
+    {
+        b8,
+        b16,
+        b32,
+        b64,
+    }
+
+    protected enum RescaleMode
+    {
+        None,
+        Normal,
+        Global,
+        AveragePool,
+        ShiftOnly,
+    }
+
+    // U85 TRM: ACC_FORMAT.acc_input
+    // U55 only uses Reset
+    protected enum AccumulatorInput
+    {
+        Reset,
+        Keep,
+        Ifm2
+    }
+
+    // U85 TRM: NPU_SET_IFM/IFM2/OFM_PRECISION.activation_storage
+    // U55 only uses Tile2x2
+    protected enum TileStorage
+    {
+        Tile2x2 = 0,
+        Tile3x1 = 1,
+        Chained = 2,
+        None = 3,
     }
 }

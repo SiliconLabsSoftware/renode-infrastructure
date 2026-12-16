@@ -502,14 +502,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
         // emulate power down by adding a BusFaulter peripheral at
         // the same address which will intercept all transactions
         // targeting the peripheral.  Note, for a multi core
-        // implementation (i.e. Logan) there could possibly be
-        // collisions between the BusFaulter registrations (added
-        // for em2 emulation) and the Interceptor registrations
-        // (added for bus isolation modeling).  my idea here is,
-        // if necessary, add a API that allows the IMU to register
-        // a callback.  the PowerDown / PowerUp methods can then
-        // invoke the callback to coordinate any overlap between
-        // the BusFaulters and the Interceptors.
+        // implementation there could possibly be collisions between
+        // the BusFaulter registrations (added for em2 emulation)
+        // and the Interceptor registrations (added for bus isolation
+        // modeling).  my idea here is, if necessary, add a API that
+        // allows the IMU to register a callback. The PowerDown / PowerUp
+        // methods can then invoke the callback to coordinate any overlap
+        // between the BusFaulters and the Interceptors.
         private void PowerDownPeripheral(IPeripheral peripheral)
         {
             var sysbus = machine.GetSystemBus(parent);

@@ -76,7 +76,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 currentMappings.Add(new SegmentMapping(segment));
                 mappedMemory.Add(segment.GetRange());
-                SetAccessMethod(segment.GetRange(), true);
+                SetAccessMethod(segment.GetRange(), asMemory: true, segment.MappedAccess);
             }
             this.NoisyLog("Registered memory at 0x{0:X}, size 0x{1:X}.", segment.StartingOffset, segment.Size);
         }
@@ -109,7 +109,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     disabledMemory.Add(range);
                 }
-                SetAccessMethod(range, asMemory: enabled);
+                SetAccessMethod(range, asMemory: enabled, MappedAccess.KeepPrevious);
             }
         }
 
@@ -119,7 +119,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 // when unmapping memory, two things have to be done
                 // first is to flag address range as no-memory (that is, I/O)
-                SetAccessMethod(range, asMemory: false);
+                SetAccessMethod(range, asMemory: false, MappedAccess.All);
 
                 // remove mappings that are not used anymore
                 currentMappings = currentMappings.
@@ -520,26 +520,17 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public void ResetMmuWindow(ulong id)
         {
-            if(AssertMmuEnabled())
-            {
-                TlibResetMmuWindow(id);
-            }
+            TlibResetMmuWindow(id);
         }
 
         public void ResetMmuWindowsCoveringAddress(ulong address)
         {
-            if(AssertMmuEnabled())
-            {
-                TlibResetMmuWindowsCoveringAddress(address);
-            }
+            TlibResetMmuWindowsCoveringAddress(address);
         }
 
         public void ResetAllMmuWindows()
         {
-            if(AssertMmuEnabled())
-            {
-                TlibResetAllMmuWindows();
-            }
+            TlibResetAllMmuWindows();
         }
 
         public ulong AcquireExternalMmuWindow(ExternalMmuBase.Privilege type)
@@ -1117,10 +1108,10 @@ namespace Antmicro.Renode.Peripherals.CPU
             this.Log((LogLevel)level, s);
         }
 
-        protected override void UpdateRequestedHaltedState()
+        protected override void OnUnhalt()
         {
-            base.UpdateRequestedHaltedState();
-            TlibInvalidateTranslationCache();
+            // Halted CPUs skip dirty-address updates, so the CPU thread clears its cache before it runs again.
+            pendingTranslationCacheClearing = true;
         }
 
         protected override void DisposeInner(bool silent = false)
@@ -1131,6 +1122,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             TlibDispose();
             RenodeFreeHostBlocks();
             binder.Dispose();
+            File.Delete(libraryFile);
             if(dirtyAddressesPtr != IntPtr.Zero)
             {
                 memoryManager.Free(dirtyAddressesPtr);
@@ -1717,7 +1709,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             return true;
         }
 
-        private void SetAccessMethod(Range range, bool asMemory)
+        private void SetAccessMethod(Range range, bool asMemory, MappedAccess mappedAccess)
         {
             using(machine?.ObtainPausedState(true))
             {
@@ -1731,7 +1723,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
                 if(asMemory)
                 {
-                    TlibMapRange(range.StartAddress, range.Size);
+                    TlibMapRange(range.StartAddress, range.Size, (uint)mappedAccess);
                 }
                 else
                 {
@@ -2064,7 +2056,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 var range = mapping.Segment.GetRange();
                 if(!disabledMemory.ContainsOverlappingRange(range))
                 {
-                    SetAccessMethod(range, asMemory: true);
+                    SetAccessMethod(range, asMemory: true, mapping.Segment.MappedAccess);
                 }
             }
         }
@@ -2310,7 +2302,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         private readonly Action<uint> TlibSetSyncPcEveryInstructionDisabled;
 
         [Import]
-        private readonly Action<ulong, ulong> TlibMapRange;
+        private readonly Action<ulong, ulong, uint> TlibMapRange;
 
         [Import]
         private readonly Action<int> TlibSetOnBlockTranslationEnabled;
@@ -2611,13 +2603,12 @@ namespace Antmicro.Renode.Peripherals.CPU
             public IntPtr Allocate(IntPtr size)
             {
                 var ptr = Marshal.AllocHGlobal(size);
-                var sizeNormalized = Misc.NormalizeBinary((double)size);
                 if(!ourPointers.TryAdd(ptr, (long)size))
                 {
-                    throw new InvalidOperationException($"Trying to allocate a {sizeNormalized}B pointer that already exists is the memory database.");
+                    throw new InvalidOperationException($"Trying to allocate a {Misc.NormalizeBinary((double)size)}B pointer that already exists in the memory database.");
                 }
                 Interlocked.Add(ref allocated, (long)size);
-                parent.NoisyLog("Allocated {0}B pointer at 0x{1:X}.", sizeNormalized, ptr);
+                parent.NoisyLog($"Allocated {Misc.NormalizeBinary((double)size)}B pointer at 0x{ptr:X}.");
                 PrintAllocated();
                 return ptr;
             }
@@ -2638,7 +2629,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                     throw new InvalidOperationException($"Trying to reallocate a pointer at 0x{oldPointer:X} which wasn't allocated by this memory manager.");
                 }
                 var ptr = Marshal.ReAllocHGlobal(oldPointer, newSize);
-                parent.NoisyLog("Reallocated a pointer: old size {0}B at 0x{1:X}, new size {2}B at 0x{3:X}.", Misc.NormalizeBinary(oldSize), oldPointer, Misc.NormalizeBinary((double)newSize), ptr);
+                parent.NoisyLog($"Reallocated a pointer: old size {Misc.NormalizeBinary(oldSize)}B at 0x{oldPointer:X}, new size {Misc.NormalizeBinary((double)newSize)}B at 0x{ptr:X}.");
                 Interlocked.Add(ref allocated, (long)newSize - oldSize);
                 ourPointers.TryAdd(ptr, (long)newSize);
                 return ptr;
@@ -2650,7 +2641,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     throw new InvalidOperationException($"Trying to free a pointer at 0x{ptr:X} which wasn't allocated by this memory manager.");
                 }
-                parent.NoisyLog("Deallocated a {0}B pointer at 0x{1:X}.", Misc.NormalizeBinary(oldSize), ptr);
+                parent.NoisyLog($"Deallocated a {Misc.NormalizeBinary(oldSize)}B pointer at 0x{ptr:X}.");
                 Marshal.FreeHGlobal(ptr);
                 Interlocked.Add(ref allocated, -oldSize);
             }
@@ -2665,7 +2656,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
             private void PrintAllocated()
             {
-                parent.NoisyLog("Allocated is now {0}B.", Misc.NormalizeBinary(Interlocked.Read(ref allocated)));
+                parent.NoisyLog($"Allocated is now {Misc.NormalizeBinary(Interlocked.Read(ref allocated))}.");
             }
 
             private long allocated;

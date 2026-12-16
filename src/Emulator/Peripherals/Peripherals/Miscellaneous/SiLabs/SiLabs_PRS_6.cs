@@ -11,6 +11,7 @@ using System;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.DMA;
 using Antmicro.Renode.Peripherals.Timers;
 using Antmicro.Renode.Peripherals.Wireless;
 
@@ -20,11 +21,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
     [AllowedTranslations(AllowedTranslation.ByteToDoubleWord)]
     public partial class SiLabs_PRS_6
     {
-        public SiLabs_PRS_6(IMachine machine, SiLabs_HFXO_3 hfxo, SiLabs_SYSRTC_1 sysrtc, SiLabs_xG24_LPW lpw) : base(machine)
+        public SiLabs_PRS_6(IMachine machine, SiLabs_HFXO_3 hfxo, SiLabs_SYSRTC_1 sysrtc, SiLabs_xG24_LPW lpw, SiLabs_LDMA_0_3 ldma = null) : base(machine)
         {
             this.hfxo = hfxo;
             this.sysrtc = sysrtc;
             this.lpw = lpw;
+            this.ldma = ldma;
 
             Define_Registers();
 
@@ -49,11 +51,29 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                 () => OnAsyncSignalReceived(14),
                 () => OnAsyncSignalReceived(15),
             };
+
+            // Handles the level of an async signal for the producers that are not pulses.
+            asyncLevelHandlers = new Action<bool>[NumberOfAsyncChannels];
+            for(var i = 0; i < NumberOfAsyncChannels; i++)
+            {
+                var channel = (uint)i;
+                asyncLevelHandlers[i] = level => OnAsyncLevelReceived(channel, level);
+            }
         }
 
         partial void PRS_Reset()
         {
             registers.Reset();
+            if(asyncLevelHandlers != null)
+            {
+                for(uint i = 0; i < NumberOfAsyncChannels; i++)
+                {
+                    UnsubscribeFromLevelEvents(i);
+                }
+            }
+            // The LDMA resets its own view of the PRS levels, so there is nothing to tell it here.
+            Array.Clear(asyncLevels, 0, asyncLevels.Length);
+            softwareLevels = 0;
         }
 
         // Implementing declaration
@@ -66,7 +86,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             this.Log(LogLevel.Debug, "ASYNC CH-{0} CTRL WRITE: sourcesel {1} sigsel 0x{2:X}", index, sourcesel, sigsel);
 
             // Subscribing to an event according to the sourcesel and sigsel
-            if(sourcesel == AsyncProducerSourceSelect.Sysrtc0)
+            if(sourcesel == AsyncProducerSourceSelect.None)
+            {
+                // A channel without a producer falls back to its software level, which is low
+                // unless SWLEVEL holds it high.
+                machine.ClockSource.ExecuteInLock(delegate
+                {
+                    UnsubscribeFromAllEvents(index);
+                });
+            }
+            else if(sourcesel == AsyncProducerSourceSelect.Sysrtc0)
             {
                 if(sigsel == (uint)SysrtcSignalSelect.Group0Compare0)
                 {
@@ -143,9 +172,47 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                     this.Log(LogLevel.Error, "Unhandled PROTIMERL SIGSEL {0} on channel {1}", sigsel, index);
                 }
             }
+            else if(sourcesel == AsyncProducerSourceSelect.ModemL)
+            {
+                if(sigsel == (uint)ModemLSignalSelect.Ant0)
+                {
+                    this.Log(LogLevel.Debug, "Subscribing to MODEML ANT0 level on channel {0}", index);
+                    machine.ClockSource.ExecuteInLock(delegate
+                    {
+                        UnsubscribeFromAllEvents(index);
+                        lpw.MODEM_AntennaSelect0Event += asyncLevelHandlers[index];
+                        OnAsyncLevelReceived((uint)index, lpw.MODEM_AntennaSelect0Level);
+                    });
+                }
+                else if(sigsel == (uint)ModemLSignalSelect.Ant1)
+                {
+                    this.Log(LogLevel.Debug, "Subscribing to MODEML ANT1 level on channel {0}", index);
+                    machine.ClockSource.ExecuteInLock(delegate
+                    {
+                        UnsubscribeFromAllEvents(index);
+                        lpw.MODEM_AntennaSelect1Event += asyncLevelHandlers[index];
+                        OnAsyncLevelReceived((uint)index, lpw.MODEM_AntennaSelect1Level);
+                    });
+                }
+                else
+                {
+                    this.Log(LogLevel.Error, "Unhandled MODEML SIGSEL {0} on channel {1}", sigsel, index);
+                }
+            }
             else
             {
                 this.Log(LogLevel.Error, "Unhandled PRS ASYNC CH CTRL SOURCESEL {0} on channel {1}", sourcesel, index);
+            }
+        }
+
+        // SWLEVEL holds a programmable level on each async channel. It is XOR'ed with the producer signal, and
+        // the producer signals are not modelled as levels, so the channel simply follows SWLEVEL.
+        partial void Async_swlevel_Write(uint a, uint b)
+        {
+            softwareLevels = b;
+            for(uint i = 0; i < NumberOfAsyncChannels; i++)
+            {
+                OnAsyncLevelReceived(i, ((b >> (int)i) & 0x1) != 0);
             }
         }
 
@@ -156,7 +223,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                 bool newValue = ((b >> (int)i) & 0x1) != 0;
                 if(newValue)
                 {
-                    OnAsyncSignalReceived(i);
+                    OnAsyncPulseReceived(i);
                 }
             }
         }
@@ -177,6 +244,50 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             {
                 lpw.PROTIMER_CaptureComparePrsEvent[i] -= asyncSignalHandlers[channel];
             }
+
+            UnsubscribeFromLevelEvents(channel);
+
+            // A channel whose producer goes away is left with its software level, which is low unless SWLEVEL
+            // holds it high. The consumers see the drop as a falling edge.
+            OnAsyncLevelReceived((uint)channel, ((softwareLevels >> (int)channel) & 1) != 0);
+        }
+
+        private void UnsubscribeFromLevelEvents(ulong channel)
+        {
+            lpw.MODEM_AntennaSelect0Event -= asyncLevelHandlers[channel];
+            lpw.MODEM_AntennaSelect1Event -= asyncLevelHandlers[channel];
+        }
+
+        // The level of an async channel. The PRS channel follows it, so consumers see the rising and the
+        // falling edges. The first eight channels also drive the LDMA SYNCTRIG bits. SWLEVEL and SWPULSE
+        // call this, as do the level producers (MODEML antenna select), and so can a test to drive a channel
+        // directly. The pulse producer events (SYSRTC, HFXO and PROTIMER) are not modelled as levels yet: they
+        // only trigger the consumers, see OnAsyncSignalReceived.
+        public void OnAsyncLevelReceived(uint channel, bool level)
+        {
+            if(asyncLevels[channel] == level)
+            {
+                return;
+            }
+
+            asyncLevels[channel] = level;
+            this.Log(LogLevel.Noisy, "Async level {0} on channel {1}", level ? "high" : "low", channel);
+
+            ldma?.OnPrsAsyncSignal((int)channel, level);
+
+            if(level)
+            {
+                OnAsyncSignalReceived(channel);
+            }
+        }
+
+        // SWPULSE is XOR'ed with the channel level for one cycle, so a pulse on a low channel is a high pulse
+        // and a pulse on a high channel is a low pulse.
+        private void OnAsyncPulseReceived(uint channel)
+        {
+            var level = asyncLevels[channel];
+            OnAsyncLevelReceived(channel, !level);
+            OnAsyncLevelReceived(channel, level);
         }
 
         private void OnAsyncSignalReceived(uint channel)
@@ -229,8 +340,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             // TODO: Add more conditional blocks as we get more events
         }
 
+        private uint softwareLevels;
+
         // An array of methods which handle an async signal on a given channel
         private readonly Action[] asyncSignalHandlers;
+
+        // An array of methods which handle the level of an async signal on a given channel
+        private Action<bool>[] asyncLevelHandlers;
+
+        private readonly bool[] asyncLevels = new bool[NumberOfAsyncChannels];
+
+        // The LDMA takes the first eight async channels as hardware synchronization triggers
+        private readonly SiLabs_LDMA_0_3 ldma;
 
         // A reference to sysrtc so that the prs can subscribe to events the sysrtc produces
         private readonly SiLabs_SYSRTC_1 sysrtc;
@@ -323,6 +444,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
         {
             Status = 0,
             Status1 = 1,
+        }
+
+        private enum ModemLSignalSelect
+        {
+            Advance = 0,
+            Ant0 = 1,
+            Ant1 = 2,
         }
 
         private enum ProtimerLSignalSelect

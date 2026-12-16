@@ -84,19 +84,31 @@ public partial class ARM_EthosU85
         // The resize accumulator is int31_t for 8-bit input and int39_t for signed 16-bit input (U85 TRM 3.10.11).
         var accumulatorBits = ifmByteLength == 1 ? 31 : 39;
 
-        var activation = default(FusedActivation);
+        FusedActivation? activation = null;
         if(ofmByteLength != 8)
         {
-            if(!TryPrepareActivation(out activation) || !ValidateOutputZeroPoint(FeatureMap.Ofm, activation))
+            if(!TryPrepareActivation(out activation) || !ValidateOutputZeroPoint(FeatureMap.Ofm, (FusedActivationU85)activation))
             {
                 return false;
             }
         }
 
+        // Mocked Feature Maps
+        var input = new FeatureMapTiles();
+        input.Map = FeatureMap.Ifm;
+        var output = new FeatureMapTiles();
+        output.Map = FeatureMap.Ofm;
+
         this.DebugLog(
-            "Resize {0}: output={1}x{2}x{3}, input={4}x{5}, scale={6}/{7}, offset={8}/{9}, step={10}+{11}/{12}+{13}, IFM precision=0x{14:X4}, OFM precision=0x{15:X4}",
-            resizeMode, outputWidth, outputHeight, outputDepth, ifmWidthM1 + 1, ifmHeightM1 + 1,
-            scaleX, scaleY, xOffset, yOffset, stepXInt, stepXMod, stepYInt, stepYMod, commandRegisters.IfmPrecision, commandRegisters.OfmPrecision);
+            $"Resize {resizeMode}: " +
+            $"output={outputWidth}x{outputHeight}x{outputDepth}, " +
+            $"input={ifmWidthM1 + 1}x{ifmHeightM1 + 1}, " +
+            $"scale={scaleX}/{scaleY}, " +
+            $"offset={xOffset}/{yOffset}, " +
+            $"step={stepXInt}+{stepXMod}/{stepYInt}+{stepYMod}, " +
+            $"IFM precision=0x{commandRegisters.IfmPrecision:X4}, " +
+            $"OFM precision=0x{commandRegisters.OfmPrecision:X4}"
+        );
 
         var yInt = yOffset < 0 ? -1 : 0;
         var yMod = yOffset < 0 ? yOffset + scaleY : yOffset;
@@ -129,31 +141,24 @@ public partial class ARM_EthosU85
 
                 for(var oc = 0; oc < outputDepth; oc++)
                 {
-                    if(!TryGetFeatureMapValue(FeatureMap.Ifm, iy0, ix0, oc, out var v0))
-                    {
-                        return false;
-                    }
+                    var v0 = GetFeatureMapValue(input, iy0, ix0, oc);
 
                     long acc;
                     switch(resizeMode)
                     {
                     case ResizeMode.Bilinear:
-                        if(!TryGetFeatureMapValue(FeatureMap.Ifm, iy0, ix1, oc, out var v1)
-                            || !TryGetFeatureMapValue(FeatureMap.Ifm, iy1, ix0, oc, out var v2)
-                            || !TryGetFeatureMapValue(FeatureMap.Ifm, iy1, ix1, oc, out var v3))
-                        {
-                            return false;
-                        }
+                        var v1 = GetFeatureMapValue(input, iy0, ix1, oc);
+                        var v2 = GetFeatureMapValue(input, iy1, ix0, oc);
+                        var v3 = GetFeatureMapValue(input, iy1, ix1, oc);
+
                         acc = (scaleY - yMod) * ((scaleX - xMod) * v0 + xMod * v1)
                             + yMod * ((scaleX - xMod) * v2 + xMod * v3);
                         break;
                     case ResizeMode.Nearest:
                         var ix = 2 * xMod < scaleX ? ix0 : ix1;
                         var iy = 2 * yMod < scaleY ? iy0 : iy1;
-                        if(!TryGetFeatureMapValue(FeatureMap.Ifm, iy, ix, oc, out acc))
-                        {
-                            return false;
-                        }
+                        acc = GetFeatureMapValue(input, iy, ix, oc);
+
                         break;
                     case ResizeMode.Replicate:
                         acc = v0;
@@ -170,10 +175,10 @@ public partial class ARM_EthosU85
                     }
                     if(ofmByteLength != 8)
                     {
-                        outputValue = ActivationStage(outputValue, activation);
+                        outputValue = ActivationStage(outputValue, activation!);
                     }
 
-                    if(!WriteOfmValue(oy, ox, oc, outputValue))
+                    if(!WriteFeatureMapValue(output, oy, ox, oc, outputValue))
                     {
                         return false;
                     }
@@ -221,15 +226,15 @@ public partial class ARM_EthosU85
             return false;
         }
 
-        var ifmStorage = (ifmPrecision >> 14) & 0b11;
-        if(!Check(ifmStorage != (int)TileStorage.Chained, "chained IFM storage is not supported")
-            || !Check(ifmStorage != (int)TileStorage.None, "IFM activation storage is required"))
+        var ifmStorage = GetActivationStorage(ifmPrecision);
+        if(!Check(ifmStorage != TileStorage.Chained, "chained IFM storage is not supported")
+            || !Check(ifmStorage != TileStorage.None, "IFM activation storage is required"))
         {
             return false;
         }
 
-        var ofmStorage = (ofmPrecision >> 14) & 0b11;
-        if(!Check(ofmStorage != (int)TileStorage.Chained, "chained OFM storage is not supported")
+        var ofmStorage = GetActivationStorage(ofmPrecision);
+        if(!Check(ofmStorage != TileStorage.Chained, "chained OFM storage is not supported")
             || !Check(((ofmPrecision >> 11) & 0b111) == 0, "OFM transposition is not supported"))
         {
             return false;
@@ -245,7 +250,7 @@ public partial class ARM_EthosU85
         var (_, ofmByteLength) = DecodeActivationType(ofmPrecision, isOfm: true);
         var reverse = (ActivationReverse)((ofmPrecision >> 9) & 0b11);
         // write_ofm returns before applying reverse when storage is disabled.
-        if(!Check(ofmStorage == (int)TileStorage.None || reverse == ActivationReverse.None || ofmByteLength != 8,
+        if(!Check(ofmStorage == TileStorage.None || reverse == ActivationReverse.None || ofmByteLength != 8,
                 "OFM reverse with 64-bit output is not supported"))
         {
             return false;

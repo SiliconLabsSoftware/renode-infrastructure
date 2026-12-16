@@ -11,15 +11,17 @@ using System.Collections.Generic;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Core.Structure.Registers;
+using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.CPU;
 
 namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
 {
     public class SiLabs_RvCfg_2 : SiLabsPeripheral, ISiLabs_RvConfig
     {
-        public SiLabs_RvCfg_2(Machine machine, BaseRiscV cpu = null) : base(machine)
+        public SiLabs_RvCfg_2(Machine machine, BaseRiscV cpu = null, bool startsCpuOnFetchEnable = false) : base(machine)
         {
             this.cpu = cpu;
+            this.startsCpuOnFetchEnable = startsCpuOnFetchEnable;
         }
 
         // Paired RISC-V core from .repl.
@@ -40,11 +42,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                 {(long)Registers.IpVersion, new DoubleWordRegister(this, 0x00000002)
                     .WithValueField(0, 32, FieldMode.Read, name: "IPVERSION")
                 },
+                {(long)Registers.SoftwareReset, new DoubleWordRegister(this)
+                    .WithFlag(0, name: "SWRST")
+                    .WithReservedBits(1, 31)
+                },
                 {(long)Registers.FetchEnable, new DoubleWordRegister(this)
-                    .WithValueField(0, 32, out fetchEnable, name: "FETCHENABLE")
+                    .WithValueField(0, 32, out fetchEnable, writeCallback: UpdateFetchEnable, name: "FETCHENABLE")
                 },
                 {(long)Registers.BootAddressConfig, new DoubleWordRegister(this)
                     .WithValueField(0, 32, out bootAddress, name: "BOOTADDRCFG")
+                },
+                {(long)Registers.MtVecAddressConfig, new DoubleWordRegister(this)
+                    .WithValueField(0, 32, name: "MTVECADDRCFG")
+                },
+                {(long)Registers.Status, new DoubleWordRegister(this)
+                    .WithValueField(0, 32, FieldMode.Read, name: "STATUS")
                 },
             };
             return new DoubleWordRegisterCollection(this, registerDictionary);
@@ -52,10 +64,31 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
 
         protected override Type RegistersType => typeof(Registers);
 
+        private void UpdateFetchEnable(ulong oldValue, ulong newValue)
+        {
+            if(!startsCpuOnFetchEnable || cpu == null)
+            {
+                return;
+            }
+
+            var wasEnabled = (oldValue & 1u) != 0;
+            var enabled = (newValue & 1u) != 0;
+            if(!enabled || wasEnabled)
+            {
+                return;
+            }
+
+            cpu.PC = bootAddress.Value;
+            cpu.IsHalted = false;
+            cpu.Resume();
+            this.Log(LogLevel.Info, "Started RISC-V core at 0x{0:X}", bootAddress.Value);
+        }
+
         private IValueRegisterField fetchEnable;
         private IValueRegisterField bootAddress;
 
         private readonly BaseRiscV cpu;
+        private readonly bool startsCpuOnFetchEnable;
 
         private enum Registers
         {

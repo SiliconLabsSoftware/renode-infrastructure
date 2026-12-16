@@ -303,7 +303,7 @@ namespace Antmicro.Renode.Peripherals.UART
             machine.ClockSource.ExecuteInLock(delegate
             {
                 var txIrq = ((txCompleteInterruptEnable.Value && txCompleteInterrupt.Value)
-                             || (txBufferLevelInterruptEnable.Value && txBufferLevelInterrupt.Value));
+                             || (txBufferLevelInterruptEnable.Value && transmitterEnableFlag.Value));
                 TransmitIRQ.Set(txIrq);
 
                 var rxIrq = ((rxDataValidInterruptEnable.Value && rxDataValidInterrupt.Value)
@@ -350,7 +350,6 @@ namespace Antmicro.Renode.Peripherals.UART
             else
             {
                 TransmitCharacter(data);
-                txBufferLevelInterrupt.Value = true;
                 txCompleteInterrupt.Value = true;
                 UpdateInterrupts();
             }
@@ -508,7 +507,9 @@ namespace Antmicro.Renode.Peripherals.UART
                     },
                     {(long)Registers.InterruptFlag, new DoubleWordRegister(this)
                     .WithFlag(0, out txCompleteInterrupt, name: "TXCIF")
-                    .WithFlag(1, out txBufferLevelInterrupt, name: "TXFLIF")
+                    // TX is instantaneous, so the TX FIFO is always below the level threshold and TXFL cannot stay cleared
+                    // when we are transmitting data
+                    .WithFlag(1, valueProviderCallback: _ => transmitterEnableFlag.Value, name: "TXFLIF")
                     .WithFlag(2, out rxDataValidInterrupt, name: "RXFLIF")
                     .WithFlag(3, out rxBufferFullInterrupt, name: "RXFULLIF")
                     .WithFlag(4, out rxOverflowInterrupt, name: "RXOFIF")
@@ -611,7 +612,7 @@ namespace Antmicro.Renode.Peripherals.UART
                     .WithReservedBits(31,1)
                     .WithChangeCallback((_, __) => UpdateEm1pRequest())
                 },
-                {(long)Registers.Cfg_2, new DoubleWordRegister(this)
+                {(long)Registers.Cfg_2, new DoubleWordRegister(this, 0x20)
                     .WithFlag(0, name: "MASTER")
                     .WithFlag(1, name: "CLKPOL")
                     .WithFlag(2, name: "CLKPHA")
@@ -623,7 +624,7 @@ namespace Antmicro.Renode.Peripherals.UART
                     .WithReservedBits(8,16)
                     .WithValueField(24, 8, name: "SDIV")
                 },
-                {(long)Registers.FrameCfg, new DoubleWordRegister(this)
+                {(long)Registers.FrameCfg, new DoubleWordRegister(this, 0x1002)
                     .WithValueField(0, 4, name: "DATABITS")
                     .WithReservedBits(4, 4)
                     .WithValueField(8, 2, out parityBitModeField, name: "PARITY")
@@ -645,7 +646,7 @@ namespace Antmicro.Renode.Peripherals.UART
                     .WithFlag(0, name: "IRLFEN")
                     .WithReservedBits(1, 31)
                 },
-                 {(long)Registers.Timing, new DoubleWordRegister(this)
+                 {(long)Registers.TimingCfg, new DoubleWordRegister(this, 0x50000)
                     .WithValueField(0, 2, name: "TXDELAY")
                     .WithReservedBits(2, 2)
                     .WithValueField(4, 3, name: "CSSETUP")
@@ -684,7 +685,6 @@ namespace Antmicro.Renode.Peripherals.UART
                         {
                             transmitterEnableFlag.Value = true;
                             txWakeupCleared = false;
-                            txBufferLevelInterrupt.Value = true;
                             UpdateInterrupts();
                             UpdateEm1pRequest();
                         }
@@ -694,6 +694,7 @@ namespace Antmicro.Renode.Peripherals.UART
                         if(newValue)
                         {
                             transmitterEnableFlag.Value = false;
+                            UpdateInterrupts();
                             UpdateEm1pRequest();
                         }
                     }, name: "TXDIS")
@@ -802,7 +803,6 @@ namespace Antmicro.Renode.Peripherals.UART
         private IFlagRegisterField rxOverflowInterrupt;
         private IFlagRegisterField rxBufferFullInterrupt;
         private IFlagRegisterField rxDataValidInterrupt;
-        private IFlagRegisterField txBufferLevelInterrupt;
         private IFlagRegisterField txCompleteInterrupt;
         private IValueRegisterField rxWatermark;
         private IFlagRegisterField rxDmaWakeUp;
@@ -866,7 +866,7 @@ namespace Antmicro.Renode.Peripherals.UART
             DtxDataCfg                                      = 0x0018,
             IrHfCfg                                         = 0x001C,
             IrLfCfg                                         = 0x0020,
-            Timing                                          = 0x0024,
+            TimingCfg                                       = 0x0024,
             StartFrameCfg                                   = 0x0028,
             SigFrameCfg                                     = 0x002C,
             ClkDiv                                          = 0x0030,
@@ -891,7 +891,7 @@ namespace Antmicro.Renode.Peripherals.UART
             DtxDataCfg_Set                                  = 0x1018,
             IrHfCfg_Set                                     = 0x101C,
             IrLfCfg_Set                                     = 0x1020,
-            Timing_Set                                      = 0x1024,
+            TimingCfg_Set                                   = 0x1024,
             StartFrameCfg_Set                               = 0x1028,
             SigFrameCfg_Set                                 = 0x102C,
             ClkDiv_Set                                      = 0x1030,
@@ -916,7 +916,7 @@ namespace Antmicro.Renode.Peripherals.UART
             DtxDataCfg_Clr                                  = 0x2018,
             IrHfCfg_Clr                                     = 0x201C,
             IrLfCfg_Clr                                     = 0x2020,
-            Timing_Clr                                      = 0x2024,
+            TimingCfg_Clr                                   = 0x2024,
             StartFrameCfg_Clr                               = 0x2028,
             SigFrameCfg_Clr                                 = 0x202C,
             ClkDiv_Clr                                      = 0x2030,
@@ -941,7 +941,7 @@ namespace Antmicro.Renode.Peripherals.UART
             DtxDataCfg_Tgl                                  = 0x3018,
             IrHfCfg_Tgl                                     = 0x301C,
             IrLfCfg_Tgl                                     = 0x3020,
-            Timing_Tgl                                      = 0x3024,
+            TimingCfg_Tgl                                   = 0x3024,
             StartFrameCfg_Tgl                               = 0x3028,
             SigFrameCfg_Tgl                                 = 0x302C,
             ClkDiv_Tgl                                      = 0x3030,

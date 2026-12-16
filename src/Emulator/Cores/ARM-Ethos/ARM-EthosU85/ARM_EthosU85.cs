@@ -18,21 +18,21 @@ namespace Antmicro.Renode.Peripherals.ARM_Ethos;
 // The M55 executes firmware; this device consumes the NPU queue submitted through MMIO.
 public partial class ARM_EthosU85 : ARM_EthosBase
 {
-    public ARM_EthosU85(IMachine machine, int macsPerCycle = 256) : base(machine, macsPerCycle)
+    public ARM_EthosU85(IMachine machine, uint macsPerCycle = 256) : base(machine, macsPerCycle)
     {
     }
 
     public override long Size => 0x2000;
 
-    private record U85Config(ulong MacsLog2, ulong AxiSramLog2, ulong AxiExtLog2, ulong NumWdLog2);
+    private record U85Config(ulong MacsLog2, ulong AxiSramLog2, ulong AxiExtLog2, uint NumWd, ulong NumWdLog2, uint Depthwise8BitPadding, uint Depthwise16BitPadding);
 
-    private static readonly Dictionary<int, U85Config> Configs = new()
+    private static readonly Dictionary<uint, U85Config> Configs = new()
     {
-        [128]  = new(7,  1, 0, 0),
-        [256]  = new(8,  1, 0, 0),
-        [512]  = new(9,  1, 0, 1),
-        [1024] = new(10, 1, 1, 2),
-        [2048] = new(11, 2, 1, 2),
+        [128]  = new(7,  1, 0, 1, 0, 0, 2),
+        [256]  = new(8,  1, 0, 1, 0, 0, 2),
+        [512]  = new(9,  1, 0, 2, 1, 2, 2),
+        [1024] = new(10, 1, 1, 4, 2, 6, 6),
+        [2048] = new(11, 2, 1, 4, 2, 6, 6),
     };
 
     protected override void SetConfig()
@@ -65,6 +65,9 @@ public partial class ARM_EthosU85 : ARM_EthosBase
     protected override bool RaisesIrqOnParseError => true; // U85 TRM 3.3.1.2
 
     protected override bool Supports64BitActivations => true;
+
+    // U85 TRM rescale()
+    protected override int AveragePoolReciprocalBits => 30;
 
     private bool resumeAfterStop;
     private U85Config configs = null!;

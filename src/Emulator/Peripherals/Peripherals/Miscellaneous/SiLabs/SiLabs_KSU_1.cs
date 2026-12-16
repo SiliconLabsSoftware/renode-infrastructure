@@ -24,21 +24,14 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
 
         public override void Reset()
         {
-            base.Reset();
-
             keyStorage.Clear();
-            statusRegister = 0;
-            // SETUPDONE (bit 0) tracks whether the SE has provisioned any KSU keys.
-            // Cleared on reset; set/cleared again from AddKey/RemoveKey.
-            infoRegister = 0;
-            rootControlRegister = 0;
-            rootBaseAddressMetadata = 0;
-            irkInterruptEnable = 0;
-            irkInterruptFlags = 0;
-            crypto0InterruptEnable = 0;
-            crypto0InterruptFlags = 0;
-            crypto1InterruptEnable = 0;
-            crypto1InterruptFlags = 0;
+            irkEccErrKeySlot = 0;
+            crypto0EccErrKeySlot = 0;
+            crypto1EccErrKeySlot = 0;
+            rootEccErrRamAddr = 0;
+
+            // Resets every register field, INFO.SETUPDONE included, and updates the interrupt line.
+            base.Reset();
         }
 
         public byte[] GetKey(uint slot)
@@ -57,7 +50,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             keyStorage[slot] = key;
             // Models the SE writing INFO.SETUPDONE after provisioning a KSU key.
             UpdateSetupDone();
-            this.Log(LogLevel.Noisy, "AddKey(): slot={0} size={1} setupDone={2}", slot, keyStorage.Count, (infoRegister & SetupDoneBit) != 0);
+            this.Log(LogLevel.Noisy, "AddKey(): slot={0} size={1} setupDone={2}", slot, keyStorage.Count, setupDone.Value);
         }
 
         public void RemoveKey(uint slot)
@@ -71,7 +64,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             keyStorage.Remove(slot);
             // Clear SETUPDONE once the last KSU key is gone.
             UpdateSetupDone();
-            this.Log(LogLevel.Noisy, "RemoveKey() done: slot={0} size={1} setupDone={2}", slot, keyStorage.Count, (infoRegister & SetupDoneBit) != 0);
+            this.Log(LogLevel.Noisy, "RemoveKey() done: slot={0} size={1} setupDone={2}", slot, keyStorage.Count, setupDone.Value);
         }
 
         public bool ContainsKey(uint slot)
@@ -81,112 +74,183 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             return ret;
         }
 
+        public override bool Enabled
+        {
+            get => enable != null && enable.Value;
+            set
+            {
+                if(enable != null)
+                {
+                    enable.Value = value;
+                }
+            }
+        }
+
+        // The IRK, CRYPTO0 and CRYPTO1 error interrupts are ORed together.
         public GPIO IRQ { get; }
 
         protected override DoubleWordRegisterCollection BuildRegistersCollection()
         {
             var registerDictionary = new Dictionary<long, DoubleWordRegister>
             {
-                {(long)Registers.IpVersion, new DoubleWordRegister(this, 0x00000001)
-                    .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0x00000001U, name: "IPVERSION")
+                {(long)Registers.IpVersion, new DoubleWordRegister(this, 1)
+                    .WithValueField(0, 32, FieldMode.Read, name: "IPVERSION")
                 },
                 {(long)Registers.Enable, new DoubleWordRegister(this)
-                    .WithFlag(0, out enableField, name: "ENABLE")
-                    .WithReservedBits(1, 31)
+                    .WithFlag(0, out enable, name: "EN")
+                    .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => false, name: "DISABLING")
+                    .WithReservedBits(2, 30)
                 },
                 {(long)Registers.Control, new DoubleWordRegister(this)
-                    .WithReservedBits(0, 32)
+                    .WithFlag(0, name: "RETNCTRL")
+                    .WithReservedBits(1, 31)
+                },
+                {(long)Registers.IrkCommand, new DoubleWordRegister(this)
+                    .WithFlag(0, FieldMode.Write, writeCallback: (_, value) =>
+                        {
+                            if(value)
+                            {
+                                irkEccErrKeySlot = 0;
+                            }
+                        }, name: "CLEARECC")
+                    .WithReservedBits(1, 31)
+                },
+                {(long)Registers.Crypto0Command, new DoubleWordRegister(this)
+                    .WithFlag(0, FieldMode.Write, writeCallback: (_, value) =>
+                        {
+                            if(value)
+                            {
+                                crypto0EccErrKeySlot = 0;
+                            }
+                        }, name: "CLEARECC")
+                    .WithReservedBits(1, 31)
+                },
+                {(long)Registers.Crypto1Command, new DoubleWordRegister(this)
+                    .WithFlag(0, FieldMode.Write, writeCallback: (_, value) =>
+                        {
+                            if(value)
+                            {
+                                crypto1EccErrKeySlot = 0;
+                            }
+                        }, name: "CLEARECC")
+                    .WithReservedBits(1, 31)
                 },
                 {(long)Registers.Info, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => infoRegister,
-                        writeCallback: (_, value) =>
-                        {
-                            infoRegister = (uint)value;
-                        },
-                        name: "INFO")
+                    .WithFlag(0, out setupDone, name: "SETUPDONE")
+                    .WithReservedBits(1, 31)
                 },
                 {(long)Registers.Status, new DoubleWordRegister(this)
-                    .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => statusRegister | 0x1U, name: "STATUS")
+                    // Key requests are served instantly, so the lock is acknowledged as soon as it is requested.
+                    .WithFlag(0, FieldMode.Read, valueProviderCallback: _ => keyRequestLock.Value, name: "KEYREQLOCKACK")
+                    .WithReservedBits(1, 31)
                 },
+                // The interrupt flag and enable registers are plain read/write (__IOM) bits, not write-1-to-clear:
+                // software clears a flag through the CLR alias and the model keeps whatever it is told.
                 {(long)Registers.IrkInterruptEnable, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => irkInterruptEnable,
-                        writeCallback: (_, value) =>
-                        {
-                            irkInterruptEnable = (uint)value;
-                            UpdateInterrupts();
-                        },
-                        name: "IRKINTERRUPTENABLE")
+                    .WithFlag(0, out irkInvalidCryptoIdInterruptEnable, name: "IRKINVALIDCRYPTOIDIEN")
+                    .WithFlag(1, out irkInvalidKeySlotInterruptEnable, name: "IRKINVALIDKEYSLOTIEN")
+                    .WithFlag(2, out irkKeySizeErrInterruptEnable, name: "IRKKEYSIZEERRIEN")
+                    .WithFlag(3, out irkEcc1BErrInterruptEnable, name: "IRKECC1BERRIEN")
+                    .WithFlag(4, out irkEcc2BErrInterruptEnable, name: "IRKECC2BERRIEN")
+                    .WithReservedBits(5, 27)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers.IrkInterruptFlags, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => irkInterruptFlags,
-                        writeCallback: (_, value) =>
-                        {
-                            irkInterruptFlags &= ~(uint)value; // Writing 1 clears the flag
-                            UpdateInterrupts();
-                        },
-                        name: "IRKINTERRUPTFLAGS")
+                    .WithFlag(0, out irkInvalidCryptoIdInterrupt, name: "IRKINVALIDCRYPTOIDIF")
+                    .WithFlag(1, out irkInvalidKeySlotInterrupt, name: "IRKINVALIDKEYSLOTIF")
+                    .WithFlag(2, out irkKeySizeErrInterrupt, name: "IRKKEYSIZEERRIF")
+                    .WithFlag(3, out irkEcc1BErrInterrupt, name: "IRKECC1BERRIF")
+                    .WithFlag(4, out irkEcc2BErrInterrupt, name: "IRKECC2BERRIF")
+                    .WithReservedBits(5, 27)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers.Crypto0InterruptEnable, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => crypto0InterruptEnable,
-                        writeCallback: (_, value) =>
-                        {
-                            crypto0InterruptEnable = (uint)value;
-                            UpdateInterrupts();
-                        },
-                        name: "CRYPTO0INTERRUPTENABLE")
+                    .WithFlag(0, out crypto0InvalidCryptoIdInterruptEnable, name: "CRYPTO0INVALIDCRYPTOIDIEN")
+                    .WithFlag(1, out crypto0InvalidKeySlotInterruptEnable, name: "CRYPTO0INVALIDKEYSLOTIEN")
+                    .WithFlag(2, out crypto0Ecc1BErrInterruptEnable, name: "CRYPTO0ECC1BERRIEN")
+                    .WithFlag(3, out crypto0Ecc2BErrInterruptEnable, name: "CRYPTO0ECC2BERRIEN")
+                    .WithReservedBits(4, 28)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers.Crypto0InterruptFlags, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => crypto0InterruptFlags,
-                        writeCallback: (_, value) =>
-                        {
-                            crypto0InterruptFlags &= ~(uint)value; // Writing 1 clears the flag
-                            UpdateInterrupts();
-                        },
-                        name: "CRYPTO0INTERRUPTFLAGS")
+                    .WithFlag(0, out crypto0InvalidCryptoIdInterrupt, name: "CRYPTO0INVALIDCRYPTOIDIF")
+                    .WithFlag(1, out crypto0InvalidKeySlotInterrupt, name: "CRYPTO0INVALIDKEYSLOTIF")
+                    .WithFlag(2, out crypto0Ecc1BErrInterrupt, name: "CRYPTO0ECC1BERRIF")
+                    .WithFlag(3, out crypto0Ecc2BErrInterrupt, name: "CRYPTO0ECC2BERRIF")
+                    .WithReservedBits(4, 28)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers.Crypto1InterruptEnable, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => crypto1InterruptEnable,
-                        writeCallback: (_, value) =>
-                        {
-                            crypto1InterruptEnable = (uint)value;
-                            UpdateInterrupts();
-                        },
-                        name: "CRYPTO1INTERRUPTENABLE")
+                    .WithFlag(0, out crypto1InvalidCryptoIdInterruptEnable, name: "CRYPTO1INVALIDCRYPTOIDIEN")
+                    .WithFlag(1, out crypto1InvalidKeySlotInterruptEnable, name: "CRYPTO1INVALIDKEYSLOTIEN")
+                    .WithFlag(2, out crypto1Ecc1BErrInterruptEnable, name: "CRYPTO1ECC1BERRIEN")
+                    .WithFlag(3, out crypto1Ecc2BErrInterruptEnable, name: "CRYPTO1ECC2BERRIEN")
+                    .WithReservedBits(4, 28)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers.Crypto1InterruptFlags, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => crypto1InterruptFlags,
-                        writeCallback: (_, value) =>
-                        {
-                            crypto1InterruptFlags &= ~(uint)value; // Writing 1 clears the flag
-                            UpdateInterrupts();
-                        },
-                        name: "CRYPTO1INTERRUPTFLAGS")
+                    .WithFlag(0, out crypto1InvalidCryptoIdInterrupt, name: "CRYPTO1INVALIDCRYPTOIDIF")
+                    .WithFlag(1, out crypto1InvalidKeySlotInterrupt, name: "CRYPTO1INVALIDKEYSLOTIF")
+                    .WithFlag(2, out crypto1Ecc1BErrInterrupt, name: "CRYPTO1ECC1BERRIF")
+                    .WithFlag(3, out crypto1Ecc2BErrInterrupt, name: "CRYPTO1ECC2BERRIF")
+                    .WithReservedBits(4, 28)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
-                {(long)Registers.RootControl, new DoubleWordRegister(this)
-                    .WithValueField(0, 32,
-                        valueProviderCallback: _ => rootControlRegister,
-                        writeCallback: (_, value) =>
+                {(long)Registers.IrkErrorSlot, new DoubleWordRegister(this)
+                    .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => irkEccErrKeySlot, name: "IRKECCERRKEYSLOT")
+                    .WithReservedBits(8, 24)
+                },
+                {(long)Registers.Crypto0ErrorSlot, new DoubleWordRegister(this)
+                    .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => crypto0EccErrKeySlot, name: "CRYPTO0ECCERRKEYSLOT")
+                    .WithReservedBits(8, 24)
+                },
+                {(long)Registers.Crypto1ErrorSlot, new DoubleWordRegister(this)
+                    .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => crypto1EccErrKeySlot, name: "CRYPTO1ECCERRKEYSLOT")
+                    .WithReservedBits(8, 24)
+                },
+                {(long)Registers.CoreReset, new DoubleWordRegister(this)
+                    .WithFlag(0, FieldMode.Write, writeCallback: (_, value) =>
                         {
-                            rootControlRegister = (uint)value;
-                        },
-                        name: "ROOTCONTROL")
+                            if(value)
+                            {
+                                this.Log(LogLevel.Debug, "CORERESET: the KSU state machine is not modeled, nothing to reset");
+                            }
+                        }, name: "CORERESET")
+                    .WithReservedBits(1, 31)
+                },
+                {(long)Registers.Miscellaneous, new DoubleWordRegister(this, 0x7)
+                    .WithValueField(0, 3, name: "SWAP")
+                    .WithReservedBits(3, 29)
+                },
+                {(long)Registers.RootControl, new DoubleWordRegister(this, 0x6)
+                    .WithFlag(0, out keyRequestLock, name: "KEYREQLOCK")
+                    .WithFlag(1, name: "ECCEN")
+                    .WithFlag(2, name: "ECCWEN")
+                    .WithFlag(3, name: "ECCERRFAULTEN")
+                    .WithFlag(4, name: "KEYREQERR1BITECCERR")
+                    .WithReservedBits(5, 27)
+                },
+                {(long)Registers.RootCommand, new DoubleWordRegister(this)
+                    .WithFlag(0, FieldMode.Write, writeCallback: (_, value) =>
+                        {
+                            if(value)
+                            {
+                                rootEccErrRamAddr = 0;
+                            }
+                        }, name: "CLEARECC")
+                    .WithReservedBits(1, 31)
+                },
+                {(long)Registers.RootEccErrorRamAddress, new DoubleWordRegister(this)
+                    .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => rootEccErrRamAddr, name: "ROOTECCERRRAMADDR")
                 },
                 {(long)Registers.RootBaseAddressMetadata, new DoubleWordRegister(this)
                     .WithReservedBits(0, 2)
-                    .WithValueField(2, 30,
-                        valueProviderCallback: _ => rootBaseAddressMetadata,
-                        writeCallback: (_, value) =>
-                        {
-                            rootBaseAddressMetadata = (uint)value;
-                        },
-                        name: "ROOTBASEADDRMETADATA")
+                    .WithValueField(2, 30, name: "ROOTBASEADDRMETADATA")
+                },
+                {(long)Registers.RootStatus, new DoubleWordRegister(this)
+                    .WithFlag(0, FieldMode.Read, valueProviderCallback: _ => false, name: "ROOTECC1BERR")
+                    .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => false, name: "ROOTECC2BERR")
+                    .WithReservedBits(2, 30)
                 },
             };
             return new DoubleWordRegisterCollection(this, registerDictionary);
@@ -196,9 +260,19 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
         {
             machine.ClockSource.ExecuteInLock(() =>
             {
-                var pending = ((irkInterruptFlags & irkInterruptEnable) != 0) ||
-                             ((crypto0InterruptFlags & crypto0InterruptEnable) != 0) ||
-                             ((crypto1InterruptFlags & crypto1InterruptEnable) != 0);
+                var pending = (irkInvalidCryptoIdInterrupt.Value && irkInvalidCryptoIdInterruptEnable.Value)
+                              || (irkInvalidKeySlotInterrupt.Value && irkInvalidKeySlotInterruptEnable.Value)
+                              || (irkKeySizeErrInterrupt.Value && irkKeySizeErrInterruptEnable.Value)
+                              || (irkEcc1BErrInterrupt.Value && irkEcc1BErrInterruptEnable.Value)
+                              || (irkEcc2BErrInterrupt.Value && irkEcc2BErrInterruptEnable.Value)
+                              || (crypto0InvalidCryptoIdInterrupt.Value && crypto0InvalidCryptoIdInterruptEnable.Value)
+                              || (crypto0InvalidKeySlotInterrupt.Value && crypto0InvalidKeySlotInterruptEnable.Value)
+                              || (crypto0Ecc1BErrInterrupt.Value && crypto0Ecc1BErrInterruptEnable.Value)
+                              || (crypto0Ecc2BErrInterrupt.Value && crypto0Ecc2BErrInterruptEnable.Value)
+                              || (crypto1InvalidCryptoIdInterrupt.Value && crypto1InvalidCryptoIdInterruptEnable.Value)
+                              || (crypto1InvalidKeySlotInterrupt.Value && crypto1InvalidKeySlotInterruptEnable.Value)
+                              || (crypto1Ecc1BErrInterrupt.Value && crypto1Ecc1BErrInterruptEnable.Value)
+                              || (crypto1Ecc2BErrInterrupt.Value && crypto1Ecc2BErrInterruptEnable.Value);
                 IRQ.Set(pending);
             });
         }
@@ -207,33 +281,51 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
 
         private void UpdateSetupDone()
         {
-            if(keyStorage.Count > 0)
-            {
-                infoRegister |= SetupDoneBit;
-            }
-            else
-            {
-                infoRegister &= ~SetupDoneBit;
-            }
+            setupDone.Value = keyStorage.Count > 0;
         }
 
-        private IFlagRegisterField enableField;
-        private uint statusRegister;
-        // INFO.SETUPDONE (bit 0): SE/user handshake. Host crypto waits for this
-        // before using KSU keys. Updated when SE adds/removes keys via AddKey/RemoveKey.
-        private uint infoRegister;
-        private uint rootControlRegister;
-        private uint rootBaseAddressMetadata;
-        private uint irkInterruptEnable;
-        private uint irkInterruptFlags;
-        private uint crypto0InterruptEnable;
-        private uint crypto0InterruptFlags;
-        private uint crypto1InterruptEnable;
-        private uint crypto1InterruptFlags;
+        private IFlagRegisterField enable;
+        // INFO.SETUPDONE is clear out of reset and is set once a KSU key is stored (AddKey), cleared when the
+        // last one is removed (RemoveKey). It is intentionally not set at boot (RENODE-712). The KSU is not in
+        // any EM2 power-down list of the EMU, so the register and the keys are retained across EM2.
+        private IFlagRegisterField setupDone;
+        private IFlagRegisterField keyRequestLock;
+
+        private uint irkEccErrKeySlot;
+        private uint crypto0EccErrKeySlot;
+        private uint crypto1EccErrKeySlot;
+        private uint rootEccErrRamAddr;
+
+        private IFlagRegisterField irkInvalidCryptoIdInterruptEnable;
+        private IFlagRegisterField irkInvalidCryptoIdInterrupt;
+        private IFlagRegisterField irkInvalidKeySlotInterruptEnable;
+        private IFlagRegisterField irkInvalidKeySlotInterrupt;
+        private IFlagRegisterField irkKeySizeErrInterruptEnable;
+        private IFlagRegisterField irkKeySizeErrInterrupt;
+        private IFlagRegisterField irkEcc1BErrInterruptEnable;
+        private IFlagRegisterField irkEcc1BErrInterrupt;
+        private IFlagRegisterField irkEcc2BErrInterruptEnable;
+        private IFlagRegisterField irkEcc2BErrInterrupt;
+
+        private IFlagRegisterField crypto0InvalidCryptoIdInterruptEnable;
+        private IFlagRegisterField crypto0InvalidCryptoIdInterrupt;
+        private IFlagRegisterField crypto0InvalidKeySlotInterruptEnable;
+        private IFlagRegisterField crypto0InvalidKeySlotInterrupt;
+        private IFlagRegisterField crypto0Ecc1BErrInterruptEnable;
+        private IFlagRegisterField crypto0Ecc1BErrInterrupt;
+        private IFlagRegisterField crypto0Ecc2BErrInterruptEnable;
+        private IFlagRegisterField crypto0Ecc2BErrInterrupt;
+
+        private IFlagRegisterField crypto1InvalidCryptoIdInterruptEnable;
+        private IFlagRegisterField crypto1InvalidCryptoIdInterrupt;
+        private IFlagRegisterField crypto1InvalidKeySlotInterruptEnable;
+        private IFlagRegisterField crypto1InvalidKeySlotInterrupt;
+        private IFlagRegisterField crypto1Ecc1BErrInterruptEnable;
+        private IFlagRegisterField crypto1Ecc1BErrInterrupt;
+        private IFlagRegisterField crypto1Ecc2BErrInterruptEnable;
+        private IFlagRegisterField crypto1Ecc2BErrInterrupt;
 
         private readonly Dictionary<uint, byte[]> keyStorage = new Dictionary<uint, byte[]>();
-
-        private const uint SetupDoneBit = 1u << 0;
 
         private enum Registers
         {

@@ -29,9 +29,9 @@ using Endianess = ELFSharp.ELF.Endianess;
 
 namespace Antmicro.Renode.Peripherals.Memory
 {
-    public sealed class MappedMemory : IBytePeripheral, IWordPeripheral, IDoubleWordPeripheral, IQuadWordPeripheral, IMapped, IDisposable, IKnownSize, ISpeciallySerializable, IMemory, IMultibyteWritePeripheral, ICanLoadFiles, IEndiannessAware, IHasDelayedInvalidationContext
+    public sealed class MappedMemory : IMemory, IMapped, IDisposable, ISpeciallySerializable, ICanLoadFiles, IEndiannessAware, IHasDelayedInvalidationContext
     {
-        public MappedMemory(IMachine machine, long size, int? segmentSize = null, string sharedMemoryFileRoot = null)
+        public MappedMemory(IMachine machine, long size, int? segmentSize = null, string sharedMemoryFileRoot = null, MappedAccess accessModes = MappedAccess.All)
         {
             if(size == 0)
             {
@@ -54,6 +54,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 throw new ConstructionException($"Requested {nameof(sharedMemoryFileRoot)} path {sharedMemoryFileRoot} doesn't exist.");
             }
             this.sharedMemoryFileRoot = sharedMemoryFileRoot;
+            this.AccessModes = accessModes;
 
             Init();
         }
@@ -131,6 +132,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             SegmentSize = reader.ReadInt32();
             size = reader.ReadInt64();
             ResetByte = reader.ReadByte();
+            AccessModes = (MappedAccess)reader.ReadUInt32();
             if(emptyCtorUsed)
             {
                 Init();
@@ -199,6 +201,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
+            ValidateAccessModes(write: true);
             var written = 0;
             while(written < count)
             {
@@ -238,6 +241,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
+            ValidateAccessModes(write: false);
             var read = 0;
             while(read < count)
             {
@@ -258,6 +262,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
+            ValidateAccessModes(write: true);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             if(localOffset > SegmentSize - sizeof(ulong)) // cross segment write
@@ -281,6 +286,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return 0;
             }
 
+            ValidateAccessModes(write: false);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             if(localOffset > SegmentSize - sizeof(ulong)) // cross segment read
@@ -299,6 +305,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
+            ValidateAccessModes(write: true);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             if(localOffset > SegmentSize - sizeof(uint)) // cross segment write
@@ -322,6 +329,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return 0;
             }
 
+            ValidateAccessModes(write: false);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             if(localOffset > SegmentSize - sizeof(uint)) // cross segment read
@@ -340,6 +348,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
+            ValidateAccessModes(write: true);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             if(localOffset > SegmentSize - sizeof(ushort)) // cross segment write
@@ -366,6 +375,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return 0;
             }
 
+            ValidateAccessModes(write: false);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             if(localOffset > SegmentSize - sizeof(ushort)) // cross segment read
@@ -387,6 +397,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return;
             }
 
+            ValidateAccessModes(write: true);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             Marshal.WriteByte(new IntPtr(segment.ToInt64() + localOffset), value);
@@ -401,6 +412,7 @@ namespace Antmicro.Renode.Peripherals.Memory
                 return 0;
             }
 
+            ValidateAccessModes(write: false);
             var localOffset = GetLocalOffset(offset);
             var segment = segments[GetSegmentNo(offset)];
             return Marshal.ReadByte(new IntPtr(segment.ToInt64() + localOffset));
@@ -415,6 +427,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             writer.Write(SegmentSize);
             writer.Write(size);
             writer.Write(ResetByte);
+            writer.Write((uint)AccessModes);
             byte[][] outputBuffers = new byte[segments.Length][];
             int[] encodedLengths = new int[segments.Length];
             Parallel.For(0, segments.Length, i =>
@@ -522,6 +535,8 @@ namespace Antmicro.Renode.Peripherals.Memory
             }
         }
 
+        public MappedAccess AccessModes { get; private set; }
+
         public int SegmentSize { get; private set; }
 
         // The endianness of MappedMemory matches the host endianness because it is directly backed by host memory
@@ -614,7 +629,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             describedSegments = new IMappedSegment[segmentsNo];
             for(var i = 0; i < describedSegments.Length - 1; i++)
             {
-                describedSegments[i] = new MappedSegment(this, i, (uint)SegmentSize);
+                describedSegments[i] = new MappedSegment(this, i, (uint)SegmentSize, AccessModes);
             }
             var last = describedSegments.Length - 1;
             var sizeOfLast = (uint)(size % SegmentSize);
@@ -622,7 +637,7 @@ namespace Antmicro.Renode.Peripherals.Memory
             {
                 sizeOfLast = (uint)SegmentSize;
             }
-            describedSegments[last] = new MappedSegment(this, last, sizeOfLast);
+            describedSegments[last] = new MappedSegment(this, last, sizeOfLast, AccessModes);
             sharedSegments = new SharedSegment[segmentsNo];
             for(var i = 0; i < sharedSegments.Length; i++)
             {
@@ -692,6 +707,26 @@ namespace Antmicro.Renode.Peripherals.Memory
             return registrationPointsCached;
         }
 
+        private void ValidateAccessModes(bool write)
+        {
+            if(write)
+            {
+                if((AccessModes & MappedAccess.Write) == 0 && IsOnCPUThread)
+                {
+                    throw new BusAccessException(BusAccessError.GenericError);
+                }
+            }
+            else
+            {
+                if((AccessModes & MappedAccess.Read) == 0 && IsOnCPUThread)
+                {
+                    throw new BusAccessException(BusAccessError.GenericError);
+                }
+            }
+        }
+
+        private bool IsOnCPUThread => (machine?.SystemBus.TryGetCurrentCPU(out var cpu) ?? false) && cpu.OnPossessedThread;
+
         private bool delayedInvalidation;
 
         private List<long> registrationPointsCached;
@@ -714,11 +749,12 @@ namespace Antmicro.Renode.Peripherals.Memory
 
         private class MappedSegment : IMappedSegment
         {
-            public MappedSegment(MappedMemory parent, int index, uint size)
+            public MappedSegment(MappedMemory parent, int index, uint size, MappedAccess mappedAccess)
             {
                 this.index = index;
                 this.parent = parent;
                 this.size = size;
+                MappedAccess = mappedAccess;
             }
 
             public void Touch()
@@ -754,6 +790,8 @@ namespace Antmicro.Renode.Peripherals.Memory
                     return checked((ulong)index * (ulong)parent.SegmentSize);
                 }
             }
+
+            public MappedAccess MappedAccess { get; }
 
             private readonly MappedMemory parent;
             private readonly int index;

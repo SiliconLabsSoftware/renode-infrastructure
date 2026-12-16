@@ -156,11 +156,26 @@ public partial class ARM_EthosU85
                     }
                     continue;
                 case CommandOpcode.OpConv:
+                    if(!ExecuteConv(isDepthwise: false, out var _, weightsIfm2: (parameter & 1) == 1))
+                    {
+                        ParseError("Convolution operation failed");
+                        return;
+                    }
+                    continue;
                 case CommandOpcode.OpDepthwise:
+                    if(!ExecuteConv(isDepthwise: true, out var _, weightsIfm2: (parameter & 1) == 1))
+                    {
+                        ParseError("Depthwise operation failed");
+                        return;
+                    }
+                    continue;
                 case CommandOpcode.OpPool:
-                    // TODO
-                    ParseError($"opcode +0x{opcode:X} is not implemented");
-                    return;
+                    if(!ExecutePool(parameter, out var _))
+                    {
+                        ParseError("POOL operation failed");
+                        return;
+                    }
+                    continue;
                 default:
                     ParseError($"Unknown CMD0 opcode +0x{opcode:X}");
                     return;

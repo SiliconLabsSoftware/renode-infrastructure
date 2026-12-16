@@ -262,13 +262,19 @@ namespace Antmicro.Renode.Peripherals.CPU
             set
             {
                 this.Trace();
-                if(value == clocked)
-                {
-                    return;
-                }
-                clocked = value;
 
-                UpdateRequestedHaltedState();
+                // Write under `pauseLock`, which `Resume` holds while it checks `clocked`,
+                // so that `Resume` cannot start the CPU before `OnUnhalt` has run.
+                lock(pauseLock)
+                {
+                    if(value == clocked)
+                    {
+                        return;
+                    }
+                    clocked = value;
+
+                    UpdateRequestedHaltedState();
+                }
             }
         }
 
@@ -282,13 +288,19 @@ namespace Antmicro.Renode.Peripherals.CPU
             set
             {
                 this.Trace();
-                if(value == isHalted)
-                {
-                    return;
-                }
-                isHalted = value;
 
-                UpdateRequestedHaltedState();
+                // Write under `pauseLock`, which `Resume` holds while it checks `IsHalted`,
+                // so that `Resume` cannot start the CPU before `OnUnhalt` has run.
+                lock(pauseLock)
+                {
+                    if(value == isHalted)
+                    {
+                        return;
+                    }
+                    isHalted = value;
+
+                    UpdateRequestedHaltedState();
+                }
             }
         }
 
@@ -479,6 +491,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 }
                 else
                 {
+                    OnUnhalt();
                     if(!isPausedRequested)
                     {
                         Resume();
@@ -605,6 +618,10 @@ namespace Antmicro.Renode.Peripherals.CPU
         protected override void OnPause()
         {
             Pause(new HaltArguments(HaltReason.Pause, this), checkPauseGuard: true);
+        }
+
+        protected virtual void OnUnhalt()
+        {
         }
 
         protected virtual void RequestPause()

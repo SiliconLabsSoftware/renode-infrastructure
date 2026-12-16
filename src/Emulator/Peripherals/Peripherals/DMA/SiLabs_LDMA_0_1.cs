@@ -68,6 +68,7 @@ namespace Antmicro.Renode.Peripherals.DMA
         {
             signals.Clear();
             syncTrigger = 0;
+            prsSyncLevels = 0;
             inSyncNotification = false;
             syncNotificationPending = false;
             foreach(var channel in channels)
@@ -105,6 +106,36 @@ namespace Antmicro.Renode.Peripherals.DMA
                     channels[i].StartFromSignal();
                 }
             }
+        }
+
+        // PRS asynchronous channel n drives SYNCTRIG[n]. The edge selected in SYNCHWSEL sets or
+        // clears the bit when the matching enable in SYNCHWEN is on.
+        public void OnPrsAsyncSignal(int prsChannel, bool level)
+        {
+            if(prsChannel < 0 || prsChannel >= SyncTriggerBits)
+            {
+                return;
+            }
+
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                var bit = (byte)(1 << prsChannel);
+                var wasHigh = (prsSyncLevels & bit) != 0;
+                if(wasHigh == level)
+                {
+                    return;
+                }
+                prsSyncLevels = (byte)(level ? (prsSyncLevels | bit) : (prsSyncLevels & ~bit));
+
+                var fallingSelected = !level;
+                var set = ((syncSetEnable.Value & bit) != 0 && ((syncSetEdge.Value & bit) != 0) == fallingSelected) ? bit : (byte)0;
+                var clear = ((syncClearEnable.Value & bit) != 0 && ((syncClearEdge.Value & bit) != 0) == fallingSelected) ? bit : (byte)0;
+                if(set != 0 || clear != 0)
+                {
+                    this.Log(LogLevel.Debug, "PRS channel {0} {1} edge: SYNCTRIG set=0x{2:X} clear=0x{3:X}", prsChannel, level ? "rising" : "falling", set, clear);
+                    UpdateSyncTrigger(set, clear);
+                }
+            });
         }
 
         public GPIO IRQ { get; }
@@ -249,20 +280,12 @@ namespace Antmicro.Renode.Peripherals.DMA
                     .WithReservedBits(8, 8)
                     .WithValueField(16, 8, out syncClearEnable, name: "SYNCCLREN")
                     .WithReservedBits(24, 8)
-                    .WithWriteCallback((_, __) =>
-                    {
-                        if(syncSetEnable.Value != 0 || syncClearEnable.Value != 0)
-                        {
-                            // PRS is not routed to this peripheral, so hardware sync triggers never arrive.
-                            this.Log(LogLevel.Warning, "Hardware sync triggers enabled (set=0x{0:X}, clear=0x{1:X}) but PRS driven SYNCTRIG updates are not supported.",
-                                     syncSetEnable.Value, syncClearEnable.Value);
-                        }
-                    })
                 },
                 {(long)LdmaRegisters.SYNCHWSEL, new DoubleWordRegister(this)
-                    .WithValueField(0, 8, name: "SYNCSETEDGE")
+                    // 0 selects the rising edge of the PRS signal, 1 the falling edge.
+                    .WithValueField(0, 8, out syncSetEdge, name: "SYNCSETEDGE")
                     .WithReservedBits(8, 8)
-                    .WithValueField(16, 8, name: "SYNCCLREDGE")
+                    .WithValueField(16, 8, out syncClearEdge, name: "SYNCCLREDGE")
                     .WithReservedBits(24, 8)
                 },
                 {(long)LdmaRegisters.SYNCSTATUS, new DoubleWordRegister(this)
@@ -474,6 +497,11 @@ namespace Antmicro.Renode.Peripherals.DMA
 
         private IValueRegisterField syncSetEnable;
         private IValueRegisterField syncClearEnable;
+        private IValueRegisterField syncSetEdge;
+        private IValueRegisterField syncClearEdge;
+
+        // Last level seen on each of the eight PRS asynchronous channels that can drive SYNCTRIG.
+        private byte prsSyncLevels;
 
         private readonly DoubleWordRegisterCollection ldmaRegistersCollection;
         private readonly DoubleWordRegisterCollection ldmaXbarRegistersCollection;
@@ -486,6 +514,7 @@ namespace Antmicro.Renode.Peripherals.DMA
         private const uint ClearRegisterOffset = 0x2000;
         private const uint ToggleRegisterOffset = 0x3000;
         private const int NumberOfChannels = 8;
+        private const int SyncTriggerBits = 8;
 
         private class Channel
         {
@@ -630,7 +659,10 @@ namespace Antmicro.Renode.Peripherals.DMA
 
             public void LinkLoad()
             {
-                LoadDescriptor();
+                // LINKLOAD always resolves the address written to CH_LINK as absolute. The first descriptor of
+                // a chain is always absolute, and relative mode only applies to link words inside loaded
+                // descriptors. LINKMODE is read-only, so bit 0 of a software write has no effect.
+                LoadDescriptor(AddressingMode.Absolute);
                 if(!RequestDisable && (ExecutesOnLoad || SignalIsOn))
                 {
                     StartTransfer();
@@ -818,10 +850,28 @@ namespace Antmicro.Renode.Peripherals.DMA
                         // resumed by OnSyncTriggerChanged once the match condition is fulfilled.
                         break;
                     }
+                    var loopExpired = Done && DecrementLoopCounter();
                     if(Done && descriptor.Link)
                     {
+                        if(loopExpired && !descriptorAddress.HasValue)
+                        {
+                            // The loop-else structure is the one after the current descriptor in memory. A
+                            // descriptor that was never loaded from memory has no such position, so there is
+                            // nothing safe to fetch and the channel stops.
+                            parent.Log(LogLevel.Warning, "Channel #{0} LOOPCNT expired on a descriptor that was not loaded from memory. " +
+                                       "The loop-else structure is only defined for a descriptor in memory, so the channel stops.", Index);
+                            enabled = false;
+                            break;
+                        }
                         loaded = true;
-                        LoadDescriptor();
+                        if(loopExpired)
+                        {
+                            LoadLoopElseDescriptor();
+                        }
+                        else
+                        {
+                            LoadDescriptor(descriptor.LinkMode);
+                        }
                         Done = false;
                     }
                 }
@@ -840,13 +890,44 @@ namespace Antmicro.Renode.Peripherals.DMA
                 }
             }
 
-            private void LoadDescriptor()
+            private void LoadDescriptor(AddressingMode mode)
             {
                 var address = LinkStructureAddress;
-                if(descriptorAddress.HasValue && descriptor.LinkMode == AddressingMode.Relative)
+                if(descriptorAddress.HasValue && mode == AddressingMode.Relative)
                 {
                     address = (descriptorAddress.Value + (ulong)unchecked((int)LinkStructureAddress));
                 }
+                LoadDescriptorFrom(address);
+            }
+
+            // A completed descriptor with DECLOOPCNT decrements LOOPCNT first and then tests it
+            // (synchronization structures cannot decrement it). Returns true once the counter
+            // has run out, which makes a linking descriptor take the loop-else path.
+            private bool DecrementLoopCounter()
+            {
+                if(!descriptor.DecrementLoopCount || descriptor.StructureType == StructureType.Synchronize)
+                {
+                    return false;
+                }
+                if(loopCounter.Value > 0)
+                {
+                    loopCounter.Value--;
+                }
+                parent.Log(LogLevel.Debug, "Channel #{0} LOOPCNT decremented to {1}", Index, loopCounter.Value);
+                return loopCounter.Value == 0;
+            }
+
+            // The loop-else path is the structure that immediately follows the current one in memory. The
+            // caller only uses it when the descriptor was loaded from memory, see StartTransferInner.
+            private void LoadLoopElseDescriptor()
+            {
+                var current = descriptorAddress.Value;
+                parent.Log(LogLevel.Debug, "Channel #{0} loop expired, taking the sequential structure after 0x{1:X}", Index, current);
+                LoadDescriptorFrom(current + (ulong)DescriptorSize);
+            }
+
+            private void LoadDescriptorFrom(ulong address)
+            {
                 var data = parent.machine.SystemBus.ReadBytes(address, DescriptorSize);
                 descriptorAddress = address;
                 descriptor = Packet.Decode<Descriptor>(data);
@@ -1095,6 +1176,11 @@ namespace Antmicro.Renode.Peripherals.DMA
             private int Bytes => (int)(descriptor.RequestTransferModeSelect == RequestTransferMode.All ? TransferCount : Math.Min(TransferCount, BlockSizeMultiplier)) << (byte)descriptor.Size;
 
             private Descriptor descriptor;
+            // Memory address of the structure the channel last loaded from memory. It anchors relative links
+            // and the loop-else structure. Register writes to CTRL/SRC/DST/LINK deliberately do not clear it:
+            // firmware patches the registers of an active memory descriptor (for example XFERCNT) and expects
+            // its links to keep working. A register-programmed descriptor started after a memory chain on the
+            // same channel therefore keeps the stale address; no firmware relies on that case.
             private ulong? descriptorAddress;
             private bool requestDisable;
             private bool enabled;

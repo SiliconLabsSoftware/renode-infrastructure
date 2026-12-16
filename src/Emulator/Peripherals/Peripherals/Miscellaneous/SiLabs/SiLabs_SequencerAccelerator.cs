@@ -40,6 +40,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
 
             HostIRQ = new GPIO();
             SequencerIRQ = new GPIO();
+            FastSwitchIRQ = new GPIO();
             registersCollection = BuildRegistersCollection();
         }
 
@@ -93,10 +94,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             }
         }
 
-#pragma warning disable IDE0060
         public void SequenceCompleted(uint index)
-#pragma warning restore IDE0060
         {
+            if(IsHardwareLevelStartActive((int)index))
+            {
+                sequence[index].IsPending = true;
+            }
+
             for(int i = 0; i < NumberOfSequenceConfigurations; i++)
             {
                 if(sequence[i].IsPending)
@@ -176,6 +180,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
         public GPIO HostIRQ { get; }
 
         public GPIO SequencerIRQ { get; }
+
+        public GPIO FastSwitchIRQ { get; }
 
         public uint SignalBitmask
         {
@@ -374,6 +380,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             return 0;
         }
 
+        public void SetHardwareSignal(uint signalBit, bool value)
+        {
+            if(signalBit >= NumberOfWaitStartSignals)
+            {
+                this.Log(LogLevel.Error, "SEQACC: seq_wait bit {0} out of range, must be < {1}", signalBit, NumberOfWaitStartSignals);
+                return;
+            }
+
+            bool old = (SignalBitmask & (1u << (int)signalBit)) != 0;
+            if(old == value)
+            {
+                return;
+            }
+
+            SetSignal((Enumeration_F)signalBit, value);
+            EvaluateHardwareStartOnSeqWaitChange(signalBit, rising: value);
+        }
+
         protected void TriggerHardwareStartEvent(Enumeration_B startEvent)
         {
             for(int i = 0; i < NumberOfSequenceConfigurations; i++)
@@ -385,6 +409,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                 {
                     SequenceStart((1U << i), true);
                 }
+            }
+        }
+
+        protected void EvaluateHardwareLevelStartOnConfigWrite(int index)
+        {
+            if(sequence[index].IsRunning)
+            {
+                return;
+            }
+
+            if(sequence[index].IsPending)
+            {
+                return;
+            }
+
+            if(IsHardwareLevelStartActive(index))
+            {
+                SequenceStart(1u << index, true);
             }
         }
 
@@ -406,6 +448,43 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             else
             {
                 SignalBitmask &= ~((uint)(1 << (int)signal));
+            }
+        }
+
+        private bool IsHardwareLevelStartActive(int index)
+        {
+            Enumeration_C mode = sequence[index].Field_8.Value;
+            if(mode != Enumeration_C.EnumerationCValue2 && mode != Enumeration_C.EnumerationCValue1)
+            {
+                return false;
+            }
+
+            int bit = (int)sequence[index].Field_7.Value;
+            bool level = (SignalBitmask & (1u << bit)) != 0;
+            return (mode == Enumeration_C.EnumerationCValue2) ? level : !level;
+        }
+
+        private void EvaluateHardwareStartOnSeqWaitChange(uint signalBit, bool rising)
+        {
+            for(int i = 0; i < NumberOfSequenceConfigurations; i++)
+            {
+                if((uint)sequence[i].Field_7.Value != signalBit)
+                {
+                    continue;
+                }
+
+                Enumeration_C mode = sequence[i].Field_8.Value;
+                bool fire =
+                    mode == Enumeration_C.EnumerationCValue5
+                    || (mode == Enumeration_C.EnumerationCValue4 && rising)
+                    || (mode == Enumeration_C.EnumerationCValue3 && !rising)
+                    || (mode == Enumeration_C.EnumerationCValue2 && rising)
+                    || (mode == Enumeration_C.EnumerationCValue1 && !rising);
+
+                if(fire)
+                {
+                    SequenceStart(1u << i, true);
+                }
             }
         }
 
@@ -532,6 +611,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                     isRunning = false;
                     Field_12.Value = true;
                     Field_10.Value = true;
+                    Field_31.Value = true;
                     parent.UpdateInterrupts();
 
                     parent.SequenceCompleted(index);
@@ -618,6 +698,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
 
             public bool SeqInterrupt => (Field_10.Value && Field_11.Value);
 
+            public bool FastSwitchInterrupt => (Field_31.Value && Field_32.Value);
+
             public bool IsRunning => isRunning;
 
             public bool WaitingForSignal => waitingForSignal;
@@ -632,6 +714,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
             public IFlagRegisterField Field_11;
             public IFlagRegisterField Field_10;
             public IFlagRegisterField Field_13;
+            public IFlagRegisterField Field_32;
+            public IFlagRegisterField Field_31;
 
             protected Enumeration_A ExecuteSingleInstruction()
             {

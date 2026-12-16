@@ -138,6 +138,31 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                     .WithFlag(31, out field_21, name: "REG_11_FIELD_11")
                     .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
+
+                {(long)Registers.Reg_18, new DoubleWordRegister(this)
+                    .WithFlag(0, out sequence[0].Field_31, name: "REG_18_FIELD_1")
+                    .WithFlag(1, out sequence[1].Field_31, name: "REG_18_FIELD_2")
+                    .WithFlag(2, out sequence[2].Field_31, name: "REG_18_FIELD_3")
+                    .WithFlag(3, out sequence[3].Field_31, name: "REG_18_FIELD_4")
+                    .WithFlag(4, out sequence[4].Field_31, name: "REG_18_FIELD_5")
+                    .WithFlag(5, out sequence[5].Field_31, name: "REG_18_FIELD_6")
+                    .WithFlag(6, out sequence[6].Field_31, name: "REG_18_FIELD_7")
+                    .WithFlag(7, out sequence[7].Field_31, name: "REG_18_FIELD_8")
+                    .WithReservedBits(8, 24)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
+                },
+                {(long)Registers.Reg_19, new DoubleWordRegister(this)
+                    .WithFlag(0, out sequence[0].Field_32, name: "REG_19_FIELD_1")
+                    .WithFlag(1, out sequence[1].Field_32, name: "REG_19_FIELD_2")
+                    .WithFlag(2, out sequence[2].Field_32, name: "REG_19_FIELD_3")
+                    .WithFlag(3, out sequence[3].Field_32, name: "REG_19_FIELD_4")
+                    .WithFlag(4, out sequence[4].Field_32, name: "REG_19_FIELD_5")
+                    .WithFlag(5, out sequence[5].Field_32, name: "REG_19_FIELD_6")
+                    .WithFlag(6, out sequence[6].Field_32, name: "REG_19_FIELD_7")
+                    .WithFlag(7, out sequence[7].Field_32, name: "REG_19_FIELD_8")
+                    .WithReservedBits(8, 24)
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
+                },
             };
 
             var startOffset = (long)Registers.Reg_20;
@@ -150,16 +175,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                 var i = index;
                 registerDictionary.Add(startOffset + blockSize * i + startAddressOffset,
                     new DoubleWordRegister(this)
-                        .WithValueField(0, 32, out sequence[i].Field_14, name: "REG_11_FIELD_12")
+                        .WithValueField(0, 32, out sequence[i].Field_14, name: "REG_19_FIELD_9")
                 );
                 registerDictionary.Add(startOffset + blockSize * i + configOffset,
                     new DoubleWordRegister(this, 0x10)
-                        .WithValueField(0, 5, out sequence[i].Field_3, name: "REG_11_FIELD_13")
-                        .WithEnumField<DoubleWordRegister, Enumeration_B>(5, 5, out sequence[i].Field_7, name: "REG_11_FIELD_14")
-                        .WithEnumField<DoubleWordRegister, Enumeration_C>(10, 3, out sequence[i].Field_8, name: "REG_11_FIELD_15")
-                        .WithFlag(13, out sequence[i].Field_4, name: "REG_11_FIELD_16")
-                        .WithFlag(14, out sequence[i].Field_9, name: "REG_11_FIELD_17")
+                        .WithValueField(0, 5, out sequence[i].Field_3, name: "REG_19_FIELD_10")
+                        .WithEnumField<DoubleWordRegister, Enumeration_B>(5, 5, out sequence[i].Field_7, name: "REG_19_FIELD_11")
+                        .WithEnumField<DoubleWordRegister, Enumeration_C>(10, 3, out sequence[i].Field_8, name: "REG_19_FIELD_12")
+                        .WithFlag(13, out sequence[i].Field_4, name: "REG_19_FIELD_13")
+                        .WithFlag(14, out sequence[i].Field_9, name: "REG_19_FIELD_14")
                         .WithReservedBits(15, 17)
+                        .WithWriteCallback((_, __) => EvaluateHardwareLevelStartOnConfigWrite(i))
                 );
             }
 
@@ -172,7 +198,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                 var i = index;
                 registerDictionary.Add(startOffset + blockSize * i + baseAddressOffset,
                     new DoubleWordRegister(this)
-                        .WithValueField(0, 32, out Field_1[i], name: "REG_11_FIELD_18")
+                        .WithValueField(0, 32, out Field_1[i], name: "REG_19_FIELD_15")
                 );
             }
 
@@ -208,6 +234,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous.SiLabs
                     registersCollection.TryRead((long)Registers.Reg_11, out interruptEnable);
                 }
                 SequencerIRQ.Set(irq);
+
+                irq = false;
+                Array.ForEach(sequence, x => irq |= x.FastSwitchInterrupt);
+                FastSwitchIRQ.Set(irq);
             });
         }
 

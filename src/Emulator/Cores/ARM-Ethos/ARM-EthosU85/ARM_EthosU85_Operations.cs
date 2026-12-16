@@ -6,8 +6,11 @@
 //
 
 using System;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 
 using Antmicro.Renode.Logging;
+using Antmicro.Renode.Utilities;
 
 #nullable enable
 
@@ -15,122 +18,84 @@ namespace Antmicro.Renode.Peripherals.ARM_Ethos;
 
 public partial class ARM_EthosU85
 {
-    private bool ValidateZeroPoint(FeatureMap map, int byteLength, bool signed)
+    // NPU_SET_ACC_FORMAT: acc_format [1:0], acc_input [5:4], acc_output [6], microblock [10:8].
+    protected override bool TryGetAccumulatorInputType(out AccumulatorInput accumulatorInput)
     {
-        var value = GetZeroPoint(map, signed);
-        if(signed)
+        var register = commandRegisters.AccFormat;
+        var format = register & 0b11;
+        var output = (register >> 6) & 1;
+        accumulatorInput = (AccumulatorInput)((register >> 4) & 0b11);
+
+        if(format > 1)
         {
-            if((byteLength == 1 && (value < -128 || value > 127))
-                || (byteLength != 1 && value != 0))
+            this.ErrorLog("Reserved accumulator format: {0}", format);
+            return false;
+        }
+        if(accumulatorInput > AccumulatorInput.Ifm2)
+        {
+            this.ErrorLog("Reserved accumulator input: {0}", accumulatorInput);
+            return false;
+        }
+        if(accumulatorInput == AccumulatorInput.Keep || output != 0)
+        {
+            // acc_input = keep and acc_output = disable need accumulator storage, which is not modelled.
+            this.ErrorLog("Accumulator input {0} and output {1} are not implemented", accumulatorInput, output);
+            return false;
+        }
+        return true;
+    }
+
+    // NPU_SET_IFM/IFM2/OFM_PRECISION: activation_storage [15:14].
+    protected override TileStorage GetActivationStorage(FeatureMap map) => GetActivationStorage(GetPrecision(map));
+
+    protected override bool TryGetAccumulatorBits(out int accumulatorBits)
+    {
+        var register = commandRegisters.AccFormat;
+        var format = register & 0b11;
+        accumulatorBits = format == 1 ? 48 : 32;
+        if(format > 1)
+        {
+            this.ErrorLog("Reserved accumulator format: {0}", format);
+            return false;
+        }
+        return true;
+    }
+
+    protected override bool TryGetRoundingMode(FeatureMap map, [NotNullWhen(true)] out RoundingMode? mode, out int doubleRounding)
+    {
+        doubleRounding = commandRegisters.OfmScaleDoubleRound;
+        mode = null;
+        if(map == FeatureMap.Ofm)
+        {
+            mode = commandRegisters.OfmScaleRoundMode switch
             {
-                this.ErrorLog("Invalid {0} zero point: {1}", map, value);
+                0 => RoundingMode.DoubleSymmetric,
+                1 => RoundingMode.Natural,
+                2 => RoundingMode.DoubleAsymmetric,
+                3 => RoundingMode.Symmetric,
+                4 => RoundingMode.TruncateToZero,
+                5 => RoundingMode.TruncateToLower,
+                _ => null
+            };
+
+            if(mode == null)
+            {
                 return false;
             }
         }
         else
         {
-            if((byteLength == 1 && (value < 0 || value > 255))
-                || (byteLength == 2 && value != 0 && value != 32768)
-                || (byteLength != 1 && byteLength != 2 && value != 0))
-            {
-                this.ErrorLog("Invalid {0} zero point: {1}", map, value);
-                return false;
-            }
+            this.ErrorLog("No support for rounding modes for different maps than Ofm");
+            return false;
         }
+
         return true;
-    }
-
-    private bool ValidateOutputZeroPoint(FeatureMap map, FusedActivation activation)
-    {
-        var value = GetZeroPoint(map, activation.OutputSigned);
-        // U85 TRM 3.10.57: these limits are independent of OFM precision.
-        if(activation.OutputSigned ? value < -128 || value > 127 : value > 255 && value != 32768)
-        {
-            this.ErrorLog("Invalid {0} zero point: {1}", map, value);
-            return false;
-        }
-        return true;
-    }
-
-    // U85 TRM scale_a/scale_b: input scaling applies to 8-bit inputs and to
-    // signed 16-bit inputs only.
-    private long ScaleInput(FeatureMap map, long value)
-    {
-        // Both scale_a and scale_b use IFM precision. Leaky ReLU uses scale_b
-        // for negative IFM values without reading IFM2 or its precision.
-        var (signed, byteLength) = DecodeActivationType(commandRegisters.IfmPrecision, isOfm: false);
-        if(byteLength != 1 && !(byteLength == 2 && signed))
-        {
-            return value;
-        }
-
-        var scale = map == FeatureMap.Ifm ? commandRegisters.IfmScale : commandRegisters.Ifm2Scale;
-        var shift = map == FeatureMap.Ifm ? commandRegisters.IfmScaleShift : commandRegisters.Ifm2ScaleShift;
-        var doubleRoundShift = map == FeatureMap.Ifm ? commandRegisters.IfmScaleDoubleRound : commandRegisters.Ifm2ScaleDoubleRound;
-        var roundMode = map == FeatureMap.Ifm ? commandRegisters.IfmScaleRoundMode : commandRegisters.Ifm2ScaleRoundMode;
-        var mode = roundMode != 0 ? RoundingMode.Natural : RoundingMode.DoubleSymmetric;
-        return unchecked((int)RoundedShiftRight(checked(value * scale), shift, mode, doubleRoundShift));
-    }
-
-    private RoundingMode GetOfmRoundingMode()
-    {
-        return commandRegisters.OfmScaleRoundMode switch
-        {
-            0 => RoundingMode.DoubleSymmetric,
-            1 => RoundingMode.Natural,
-            2 => RoundingMode.DoubleAsymmetric,
-            3 => RoundingMode.Symmetric,
-            4 => RoundingMode.TruncateToZero,
-            5 => RoundingMode.TruncateToLower,
-            _ => throw new InvalidOperationException("Reserved OFM rounding mode"),
-        };
-    }
-
-    private bool TryRescale(long accumulator, RescaleMode mode, out long result)
-    {
-        result = 0;
-        if(mode == RescaleMode.None)
-        {
-            result = accumulator;
-            return true;
-        }
-
-        if((commandRegisters.OfmPrecision & (1 << 8)) == 0)
-        {
-            this.ErrorLog("Elementwise operations require global output scaling");
-            return false;
-        }
-
-        RoundingMode rounding;
-        try
-        {
-            rounding = GetOfmRoundingMode();
-        }
-        catch(InvalidOperationException)
-        {
-            this.ErrorLog("Reserved OFM rounding mode");
-            return false;
-        }
-
-        try
-        {
-            var product = mode == RescaleMode.ShiftOnly
-                ? accumulator
-                : checked(accumulator * commandRegisters.OfmScale);
-            result = RoundedShiftRight(product, commandRegisters.OfmScaleShift, rounding, commandRegisters.OfmScaleDoubleRound);
-            return true;
-        }
-        catch(OverflowException)
-        {
-            this.ErrorLog("Scaling product exceeds the signed 64-bit range");
-            return false;
-        }
     }
 
     // U85 TRM 3.6.7 activation()
-    private bool TryPrepareActivation(out FusedActivation activation)
+    protected override bool TryPrepareActivation([NotNullWhen(true)] out FusedActivation? returnActivation)
     {
-        activation = default;
+        returnActivation = null;
         var register = commandRegisters.Activation;
         var function = (register >> 0) & 0x1F;
         var clipRange = ((register >> 12) & 1) == 0 ? ActivationClipRange.B16 : ActivationClipRange.None;
@@ -158,95 +123,120 @@ public partial class ARM_EthosU85
             this.ErrorLog("Reserved activation function: {0}", function);
             return false;
         }
-        if(kind != ActivationKind.None)
+
+        var outputByteLength = GetElementByteLength(FeatureMap.Ofm);
+        var outputSigned = IsSigned(FeatureMap.Ofm);
+        var activation = new FusedActivationU85
         {
-            // Unlike U55, U85 also implements tanh and sigmoid through a
-            // programmable LUT. DMA loading of that table is not implemented.
-            this.ErrorLog("Lookup table activations are not implemented for U85 elementwise operations");
-            return false;
+            OutputZeroPoint = GetZeroPoint(FeatureMap.Ofm, outputSigned),
+            OutputSigned = outputSigned,
+            OutputByteLength = outputByteLength,
+            Function = kind,
+            Table = BitHelper.GetValue(commandRegisters.Activation, 5, 3),
+        };
+
+        if(activation.Function == ActivationKind.Tanh)
+        {
+            activation.ClipMinimum = -0x10000;
+            activation.ClipMaximum = 0xffff;
+            activation.Clip = true;
+        }
+        else if(activation.Function == ActivationKind.Sigmoid)
+        {
+            activation.ClipMinimum = -0x1f000;
+            activation.ClipMaximum = 0x1efff;
+            activation.Clip = true;
+        }
+        else
+        {
+            activation.ClipMinimum = outputSigned ? (short)commandRegisters.ActivationMin : commandRegisters.ActivationMin;
+            activation.ClipMaximum = outputSigned ? (short)commandRegisters.ActivationMax : commandRegisters.ActivationMax;
+            activation.Clip = clipRange == ActivationClipRange.B16;
         }
 
-        var outputSigned = IsSigned(FeatureMap.Ofm);
-        activation = new FusedActivation
-        {
-            ClipRange = clipRange,
-            OutputZeroPoint = GetZeroPoint(FeatureMap.Ofm, outputSigned),
-            ClipMinimum = outputSigned ? (short)commandRegisters.ActivationMin : commandRegisters.ActivationMin,
-            ClipMaximum = outputSigned ? (short)commandRegisters.ActivationMax : commandRegisters.ActivationMax,
-            OutputSigned = outputSigned,
-        };
-        if(clipRange == ActivationClipRange.B16 && activation.ClipMinimum > activation.ClipMaximum)
+        if(activation.Clip && activation.ClipMinimum > activation.ClipMaximum)
         {
             this.ErrorLog("Activation minimum exceeds maximum");
             return false;
         }
+
+        if(activation.Function != ActivationKind.None)
+        {
+            var tableLimit = activation.Function switch
+            {
+                ActivationKind.LutU8U8 => 8,
+                ActivationKind.LutS8S8 => 8,
+                ActivationKind.LutS8S16 => 4,
+                ActivationKind.LutS8S32 => 2,
+                ActivationKind.LutS16S16 => 1,
+                ActivationKind.LutS16S32 => 1,
+                ActivationKind.Tanh => 1,
+                ActivationKind.Sigmoid => 1,
+                _ => throw new UnreachableException("Activation out of enum"),
+            };
+            if(activation.Table >= tableLimit)
+            {
+                this.ErrorLog($"Table index: {activation.Table} out of range for the chosen activation function: {activation.Function}");
+                return false;
+            }
+        }
+
+        returnActivation = activation;
         return true;
     }
 
-    private long ActivationStage(long value, FusedActivation activation)
+    protected override long ActivationStage(long value, FusedActivation baseActivation)
     {
+        var activation = (FusedActivationU85)baseActivation;
+
+        if(activation.OutputByteLength == 8)
+        {
+            return value;
+        }
+
         // The activation input is int32, including after a wider rescale.
         value = unchecked((int)(value + activation.OutputZeroPoint));
 
-        if(activation.ClipRange == ActivationClipRange.B16)
+        if(activation.Clip)
         {
             value = Math.Clamp(value, activation.ClipMinimum, activation.ClipMaximum);
         }
 
+        value = ApplyLookupTable(value, activation);
+
         return value;
     }
 
-    private bool TryGetFeatureMapValue(FeatureMap map, long row, long column, long channel, out long value)
+    protected override bool TryReadFeatureMap(FeatureMap map, long width, long height, long depth, [NotNullWhen(true)] out FeatureMapTiles? tiles)
     {
-        value = 0;
+        // Currently we only store which feature map we access
+        // TODO: Update U85 feature map buffering
+        tiles = new FeatureMapTiles();
+        tiles.Map = map;
+        return true;
+    }
+
+    protected override bool WriteFeatureMap(FeatureMapTiles tiles)
+    {
+        // Do nothing for U85 for now
+        return true;
+    }
+
+    protected override long GetFeatureMapValue(FeatureMapTiles tiles, long row, long column, long channel)
+    {
+        // For now U85 doesn't support tiles, so we only extract map data from the object
+        var map = tiles.Map;
         if(!TryGetElementAddress(map, row, column, channel, out var address))
         {
-            return false;
+            throw new ArgumentOutOfRangeException("Couldn't get element address");
         }
 
         var (signed, byteLength) = GetElementType(map);
         var bytes = sysbus.ReadBytes(address, byteLength);
-        value = ReadValue(bytes, 0, byteLength, signed) - GetZeroPoint(map);
-        return true;
+        return ReadValue(bytes, 0, byteLength, signed) - GetZeroPoint(map);
     }
 
-    private bool ValidateOutputChannelReverse()
-    {
-        var precision = commandRegisters.OfmPrecision;
-        var storage = (TileStorage)((precision >> 14) & 0b11);
-        var reverse = (ActivationReverse)((precision >> 9) & 0b11);
-        if(storage == TileStorage.None || reverse != ActivationReverse.C)
-        {
-            return true;
-        }
-
-        // U85 TRM 3.6.4 microblock_depth() and 3.6.5 write_ofm().
-        var microblockDepth = ((commandRegisters.AccFormat >> 8) & 0b111) switch
-        {
-            0 => macsPerCycle / 8,   // u1x1
-            1 => macsPerCycle / 16,  // u1x2
-            2 => macsPerCycle / 32,  // u1x4
-            3 => macsPerCycle / 32,  // u2x2
-            4 => macsPerCycle / 64,  // u2x4
-            5 => macsPerCycle / 128, // u4x4
-            _ => 0,
-        };
-        if(microblockDepth == 0)
-        {
-            this.ErrorLog("Reserved microblock encoding for OFM channel reverse");
-            return false;
-        }
-        var (_, _, depth) = GetOfmStripeDimensions();
-        if(depth % Math.Max(16, microblockDepth) != 0
-            && (IsNHCWB16Layout(FeatureMap.Ofm) || commandRegisters.OfmBlkDepthM1 >= 16))
-        {
-            this.ErrorLog("OFM channel reverse with a partial microblock requires NHWC and block depth at most 16");
-            return false;
-        }
-        return true;
-    }
-
-    private bool WriteOfmValue(long row, long column, long channel, long value)
+    protected override bool WriteFeatureMapValue(FeatureMapTiles? tiles, long row, long column, long channel, long value)
     {
         // U85 TRM write_ofm: record the low bit even when output storage is
         // disabled. Only the OFM has a result flag, it is unspecified for
@@ -276,6 +266,14 @@ public partial class ARM_EthosU85
             channel = depth - 1 - channel;
             break;
         }
+
+        // TODO: Implement transposition of output
+        if(((GetPrecision(FeatureMap.Ofm) >> 11) & 0b111) > 0)
+        {
+            this.ErrorLog("Transposition of output is not supported");
+            return false;
+        }
+
         if(!TryGetElementAddress(FeatureMap.Ofm, row, column, channel, out var address))
         {
             return false;
@@ -288,23 +286,324 @@ public partial class ARM_EthosU85
         return true;
     }
 
+    protected override bool ValidateConvolutionOperationRegisters(bool weightsIfm2)
+    {
+        if(weightsIfm2)
+        {
+            if(!(
+                CheckConvolution(BitHelper.GetValue(commandRegisters.IfmPrecision, 2, 2) == BitHelper.GetValue(commandRegisters.Ifm2Precision, 2, 2), "IFM2 weights requirement: Different activation precision than IFM") &&
+                CheckConvolution(BitHelper.GetValue(commandRegisters.AccFormat, 4, 2) != 2, "IFM2 weights requirement: Accumulator can't be in IFM2 mode") &&
+                CheckConvolution(BitHelper.GetValue(commandRegisters.WeightFormat, 4, 1) == 0, "IFM2 weights requirement: Weights can't be sparse") &&
+                CheckConvolution(BitHelper.GetValue(commandRegisters.KernelStride, 2, 1) == 0, "IFM2 weights requirement: Weight order should be weight first")
+            ))
+            {
+                return false;
+            }
+
+            if(!CheckConvolution(BitHelper.GetValue(GetPrecision(FeatureMap.Ifm2), 14, 2) != (int)TileStorage.Chained, "Chained IFM2 storage is not supported for OP_CONV"))
+            {
+                return false;
+            }
+        }
+
+        if(!CheckConvolution(BitHelper.GetValue(GetPrecision(FeatureMap.Ifm), 14, 2) != (int)TileStorage.Chained, "Chained IFM storage is not supported for OP_CONV"))
+        {
+            return false;
+        }
+
+        if(!CheckConvolution(BitHelper.GetValue(commandRegisters.AccFormat, 4, 2) == 0, "Accumulator inputs beside reset are not supported for OP_CONV"))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // U85 TRM 3.10.34-3.10.37: pad is 7 bits for top/left ([22:16]) and 8 bits for bottom/right ([23:16]), with reserved bits above.
+    // The pseudocode reads only the pad field, so the reserved bits are dropped.
+    protected override (int Top, int Left, int Bottom, int Right) GetIfmPadding()
+    {
+        if(CommonRegisters.IfmPadTop > 0x7F || CommonRegisters.IfmPadLeft > 0x7F
+            || CommonRegisters.IfmPadBottom > 0xFF || CommonRegisters.IfmPadRight > 0xFF)
+        {
+            this.WarningLog("Reserved bits set in the IFM padding (top 0x{0:X}, left 0x{1:X}, bottom 0x{2:X}, right 0x{3:X}); "
+                + "using only the 7-bit top/left and 8-bit bottom/right pad fields",
+                CommonRegisters.IfmPadTop, CommonRegisters.IfmPadLeft, CommonRegisters.IfmPadBottom, CommonRegisters.IfmPadRight);
+        }
+        return ((int)BitHelper.GetValue(CommonRegisters.IfmPadTop, 0, 7),
+            (int)BitHelper.GetValue(CommonRegisters.IfmPadLeft, 0, 7),
+            (int)BitHelper.GetValue(CommonRegisters.IfmPadBottom, 0, 8),
+            (int)BitHelper.GetValue(CommonRegisters.IfmPadRight, 0, 8));
+    }
+
+    // NPU_SET_IFM/IFM2/OFM_PRECISION: activation_storage [15:14].
+    private TileStorage GetActivationStorage(ushort precision)
+    {
+        return (TileStorage)((precision >> 14) & 0b11);
+    }
+
+    // U85 TRM read_ifm asserts.
+    private bool ValidateIfm(IfmUpscaleMode upscale, int strideX, int strideY)
+    {
+        // check for 2x2 upscale of this IFM
+        if(upscale != IfmUpscaleMode.None && (strideX != 1 || strideY != 1 || IsChained(FeatureMap.Ifm)))
+        {
+            this.ErrorLog("IFM upscale requires a kernel stride of 1 and a non-chained IFM");
+            return false;
+        }
+        var (signed, byteLength) = DecodeActivationType(commandRegisters.IfmPrecision, isOfm: false);
+        return ValidateZeroPoint(FeatureMap.Ifm, byteLength, signed);
+    }
+
+    // U85 TRM read_ifm2 asserts.
+    private bool ValidateIfm2(bool readAccumulator, int accumulatorBits = 32)
+    {
+        var (signed, byteLength) = DecodeActivationType(commandRegisters.Ifm2Precision, isOfm: false);
+        var (expectedSigned, expectedByteLength) = readAccumulator
+            ? (true, accumulatorBits == 48 ? 8 : 4)
+            : DecodeActivationType(commandRegisters.IfmPrecision, isOfm: false);
+
+        if(signed != expectedSigned || byteLength != expectedByteLength)
+        {
+            if(readAccumulator)
+            {
+                this.ErrorLog("Accumulator input needs a signed {0}-bit IFM2", expectedByteLength * 8);
+            }
+            else
+            {
+                this.ErrorLog("IFM2 precision 0x{0:X4} must match IFM precision 0x{1:X4}",
+                    commandRegisters.Ifm2Precision, commandRegisters.IfmPrecision);
+            }
+            return false;
+        }
+        return ValidateZeroPoint(FeatureMap.Ifm2, byteLength, signed);
+    }
+
+    // U85 TRM write_ofm asserts.
+    private bool ValidateOfm()
+    {
+        // TODO: Add assertions
+        return true;
+    }
+
+    // U85 TRM 3.6.4 microblock_depth()
+    private uint GetMicroblockDepth()
+    {
+        var microblock = BitHelper.GetValue(commandRegisters.AccFormat,8,3);
+        uint depthDivider = microblock switch
+        {
+            0 => 8,   // u1x1
+            1 => 16,  // u1x2
+            2 => 32,  // u1x4
+            3 => 32,  // u2x2
+            4 => 64,  // u2x4
+            5 => 128, // u4x4
+            _ => 0,
+        };
+
+        if(depthDivider == 0)
+        {
+            this.ErrorLog("Reserved microblock encoding");
+            return 0;
+        }
+
+        return macsPerCycle / depthDivider;
+    }
+
+    private bool ValidateZeroPoint(FeatureMap map, int byteLength, bool signed)
+    {
+        var value = GetZeroPoint(map, signed);
+        if(signed)
+        {
+            if((byteLength == 1 && (value < -128 || value > 127))
+                || (byteLength != 1 && value != 0))
+            {
+                this.ErrorLog("Invalid {0} zero point: {1}", map, value);
+                return false;
+            }
+        }
+        else
+        {
+            if((byteLength == 1 && (value < 0 || value > 255))
+                || (byteLength == 2 && value != 0 && value != 32768)
+                || (byteLength != 1 && byteLength != 2 && value != 0))
+            {
+                this.ErrorLog("Invalid {0} zero point: {1}", map, value);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool ValidateOutputZeroPoint(FeatureMap map, FusedActivationU85 activation)
+    {
+        var value = GetZeroPoint(map, activation.OutputSigned);
+        // U85 TRM 3.10.57: these limits are independent of OFM precision.
+        if(activation.OutputSigned ? value < -128 || value > 127 : value > 255 && value != 32768)
+        {
+            this.ErrorLog("Invalid {0} zero point: {1}", map, value);
+            return false;
+        }
+        return true;
+    }
+
+    private long ApplyLookupTable(long value, FusedActivationU85 activation)
+    {
+        switch(activation.Function)
+        {
+        case ActivationKind.None:
+            break;
+
+        case ActivationKind.LutU8U8:
+        {
+            int offset = (activation.Table << 8) + (int)(value & 0xFF);
+            value = ReadValue(lookupTable, offset, 1, signed: false);
+            break;
+        }
+
+        case ActivationKind.LutS8S8:
+        {
+            int offset = (activation.Table << 8) + (int)((value + 128) & 0xFF);
+            value = ReadValue(lookupTable, offset, 1, signed: true);
+            break;
+        }
+
+        case ActivationKind.LutS8S16:
+        {
+            int offset = 2 * ((activation.Table << 8) + (int)((value + 128) & 0xFF));
+            value = ReadValue(lookupTable, offset, 2, signed: true);
+            break;
+        }
+
+        case ActivationKind.LutS8S32:
+        {
+            int offset = 4 * ((activation.Table << 8) + (int)((value + 128) & 0xFF));
+            value = ReadValue(lookupTable, offset, 4, signed: true);
+            break;
+        }
+
+        case ActivationKind.LutS16S16:
+        {
+            int index = 256 + (int)(value >> 7);
+            long baseVal = ReadValue(lookupTable, (2 * index + 0) * 2, 2, signed: true);
+            long slope = ReadValue(lookupTable, (2 * index + 1) * 2, 2, signed: true);
+            value = ((baseVal << 7) + (value & 0x7F) * slope + 64) >> 7;
+            value = (short)value; // Truncate to 16-bit signed
+            break;
+        }
+
+        case ActivationKind.LutS16S32:
+        {
+            int index = 256 + (int)(value >> 7);
+            long baseVal = ReadValue(lookupTable, (2 * index + 0) * 2, 2, signed: true);
+            long slope = ReadValue(lookupTable, (2 * index + 1) * 2, 2, signed: true);
+            value = (baseVal << 7) + (value & 0x7F) * slope;
+            break;
+        }
+
+        case ActivationKind.Tanh:
+        {
+            int index = 256 + (int)(value >> 8);
+            long baseVal = ReadValue(lookupTable, (2 * index + 0) * 2, 2, signed: true);
+            long slope = ReadValue(lookupTable, (2 * index + 1) * 2, 2, signed: true);
+            long round = (value >= 0) ? 0x80 : 0x7F;
+            value = ((baseVal << 8) + (value & 0xFF) * slope + round) >> 8;
+            break;
+        }
+
+        case ActivationKind.Sigmoid:
+        {
+            int index = 256 + (int)(value >> 9);
+            long baseVal = ReadValue(lookupTable, (2 * index + 0) * 2, 2, signed: true);
+            long slope = ReadValue(lookupTable, (2 * index + 1) * 2, 2, signed: true);
+            long round = (value >= 0) ? 0x1000200 : 0x10001FF;
+            value = ((baseVal << 9) + (value & 0x1FF) * slope + round) >> 10;
+            break;
+        }
+
+        default:
+            throw new ArgumentOutOfRangeException("Activation function set to reserved type");
+        }
+
+        return value;
+    }
+
+    // U85 TRM scale_a/scale_b: input scaling applies to 8-bit inputs and to
+    // signed 16-bit inputs only.
+    private long ScaleInput(FeatureMap map, long value)
+    {
+        // Both scale_a and scale_b use IFM precision. Leaky ReLU uses scale_b
+        // for negative IFM values without reading IFM2 or its precision.
+        var (signed, byteLength) = DecodeActivationType(commandRegisters.IfmPrecision, isOfm: false);
+        if(byteLength != 1 && !(byteLength == 2 && signed))
+        {
+            return value;
+        }
+
+        var scale = map == FeatureMap.Ifm ? commandRegisters.IfmScale : commandRegisters.Ifm2Scale;
+        var shift = map == FeatureMap.Ifm ? commandRegisters.IfmScaleShift : commandRegisters.Ifm2ScaleShift;
+        var doubleRoundShift = map == FeatureMap.Ifm ? commandRegisters.IfmScaleDoubleRound : commandRegisters.Ifm2ScaleDoubleRound;
+        var roundMode = map == FeatureMap.Ifm ? commandRegisters.IfmScaleRoundMode : commandRegisters.Ifm2ScaleRoundMode;
+        var mode = roundMode != 0 ? RoundingMode.Natural : RoundingMode.DoubleSymmetric;
+        return unchecked((int)RoundedShiftRight(checked(value * scale), shift, mode, doubleRoundShift));
+    }
+
+    private bool TryGetFeatureMapValue(FeatureMap map, long row, long column, long channel, out long value)
+    {
+        value = 0;
+        if(!TryGetElementAddress(map, row, column, channel, out var address))
+        {
+            return false;
+        }
+
+        var (signed, byteLength) = GetElementType(map);
+        var bytes = sysbus.ReadBytes(address, byteLength);
+        value = ReadValue(bytes, 0, byteLength, signed) - GetZeroPoint(map);
+        return true;
+    }
+
+    private bool ValidateOutputChannelReverse()
+    {
+        var precision = commandRegisters.OfmPrecision;
+        var storage = GetActivationStorage(precision);
+        var reverse = (ActivationReverse)((precision >> 9) & 0b11);
+        if(storage == TileStorage.None || reverse != ActivationReverse.C)
+        {
+            return true;
+        }
+
+        var microblockDepth= GetMicroblockDepth();
+
+        if(microblockDepth == 0)
+        {
+            return false;
+        }
+        var (_, _, depth) = GetOfmStripeDimensions();
+        if(depth % Math.Max(16, microblockDepth) != 0
+            && (IsNHCWB16Layout(FeatureMap.Ofm) || commandRegisters.OfmBlkDepthM1 >= 16))
+        {
+            this.ErrorLog("OFM channel reverse with a partial microblock requires NHWC and block depth at most 16");
+            return false;
+        }
+        return true;
+    }
+
     private bool TryGetElementAddress(FeatureMap map, long row, long column, long channel, out ulong address)
     {
         address = 0;
-        var precision = GetPrecision(map);
-        var storage = (precision >> 14) & 0b11;
+        var storage = GetActivationStorage(map);
         var (width0, height0, _) = GetTensorDimensions(map);
         var height1 = GetTileHeight1(map);
 
         long tile = 0;
         long tileRow = row;
         long tileColumn = column;
-        if(storage == (int)TileStorage.Tile2x2)
+
+        switch(storage)
         {
+        case TileStorage.Tile2x2:
             (tile, tileRow, tileColumn) = SelectTile2x2(row, column, width0, height0, height1);
-        }
-        else if(storage == (int)TileStorage.Tile3x1)
-        {
+            break;
+        case TileStorage.Tile3x1:
             if(tileRow >= height1)
             {
                 tileRow -= height1;
@@ -315,9 +614,10 @@ public partial class ARM_EthosU85
                 tileRow -= height0;
                 tile = 1;
             }
-        }
-        else if(storage != (int)TileStorage.None)
-        {
+            break;
+        case TileStorage.None:
+            break;
+        default:
             this.ErrorLog("Unsupported {0} storage mode: {1}", map, storage);
             return false;
         }
@@ -360,13 +660,13 @@ public partial class ARM_EthosU85
         return true;
     }
 
-    private struct FusedActivation
+    private class FusedActivationU85 : FusedActivation
     {
-        public ActivationClipRange ClipRange;
-        public long OutputZeroPoint;
-        public long ClipMinimum;
-        public long ClipMaximum;
+        public ActivationKind Function;
+        public bool Clip; // Whether activation input value should be clipped to ClipMaximum/Minimum
         public bool OutputSigned;
+        public int OutputByteLength;
+        public int Table;
     }
 
     private enum ActivationReverse
@@ -375,21 +675,6 @@ public partial class ARM_EthosU85
         H,
         W,
         C,
-    }
-
-    private enum TileStorage
-    {
-        Tile2x2 = 0,
-        Tile3x1 = 1,
-        Chained = 2,
-        None = 3,
-    }
-
-    private enum RescaleMode
-    {
-        None,
-        Global,
-        ShiftOnly,
     }
 
     private enum ActivationKind

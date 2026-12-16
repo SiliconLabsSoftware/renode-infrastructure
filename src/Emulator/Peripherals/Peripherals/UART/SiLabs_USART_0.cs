@@ -443,7 +443,7 @@ namespace Antmicro.Renode.Peripherals.UART
             machine.ClockSource.ExecuteInLock(delegate
             {
                 var txIrq = ((txCompleteInterruptEnable.Value && txCompleteInterrupt.Value)
-                             || (txBufferLevelInterruptEnable.Value && txBufferLevelInterrupt.Value));
+                             || (txBufferLevelInterruptEnable.Value));
                 TransmitIRQ.Set(txIrq);
 
                 var rxIrq = ((rxDataValidInterruptEnable.Value && rxDataValidInterrupt.Value)
@@ -484,7 +484,6 @@ namespace Antmicro.Renode.Peripherals.UART
             else
             {
                 TransmitCharacter(data);
-                txBufferLevelInterrupt.Value = true;
                 txCompleteInterrupt.Value = true;
                 UpdateInterrupts();
             }
@@ -614,7 +613,9 @@ namespace Antmicro.Renode.Peripherals.UART
                     // It is unclear if this is the result of a bug in this model or a race condition
                     // in the embedded code.
                     .WithFlag(0, out txCompleteInterrupt, valueProviderCallback: _ => (txCompleteInterrupt.Value && txCompleteInterruptEnable.Value), name: "TXCIF")
-                    .WithFlag(1, out txBufferLevelInterrupt, name: "TXBLIF")
+                    // TXBLIF follows the TX buffer level, which is always empty because TX is instantaneous.
+                    // It resets to 1 like STATUS.TXBL, so it stays set whether or not the transmitter is enabled.
+                    .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => true, name: "TXBLIF")
                     .WithFlag(2, out rxDataValidInterrupt, name: "RXDATAVIF")
                     .WithFlag(3, out rxBufferFullInterrupt, name: "RXFULLIF")
                     .WithFlag(4, out rxOverflowInterrupt, name: "RXOFIF")
@@ -721,7 +722,6 @@ namespace Antmicro.Renode.Peripherals.UART
                         if(newValue)
                         {
                             transmitterEnableFlag.Value = true;
-                            txBufferLevelInterrupt.Value = true;
                             UpdateInterrupts();
                         }
                     }, name: "TXEN")
@@ -916,7 +916,6 @@ namespace Antmicro.Renode.Peripherals.UART
         private bool rxInProgress = false;
         private uint deferredActionsMask = 0;
         private IFlagRegisterField txCompleteInterrupt;
-        private IFlagRegisterField txBufferLevelInterrupt;
         private IFlagRegisterField rxDataValidInterrupt;
         private IFlagRegisterField rxBufferFullInterrupt;
         private IFlagRegisterField rxOverflowInterrupt;

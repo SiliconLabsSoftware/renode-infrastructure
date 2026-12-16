@@ -83,9 +83,9 @@ public partial class ARM_EthosU55
             .WithValueField(28, 4, FieldMode.Read, name: "product")
             .WithFlag(27, FieldMode.Read, name: "custom_dma")
             .WithReservedBits(16, 11)
-            .WithValueField(8, 8, FieldMode.Read, valueProviderCallback: _ => SharedBufferSizeInKilobytes, name: "shram_size")
+            .WithValueField(8, 8, FieldMode.Read, valueProviderCallback: _ => configs.SharedBufferSizeInKilobytes, name: "shram_size")
             .WithValueField(4, 4, FieldMode.Read, name: "cmd_stream_version")
-            .WithValueField(0, 4, FieldMode.Read, valueProviderCallback: _ => macsPerCycle == 128 ? 7u : 8u, name: "macs_per_cc");
+            .WithValueField(0, 4, FieldMode.Read, valueProviderCallback: _ => configs.MacsLog2, name: "macs_per_cc");
 
         Registers.Lock.Define(this)
             .WithValueField(0, 32, out lockValue, writeCallback: WriteLock, name: "LOCK");
@@ -103,6 +103,20 @@ public partial class ARM_EthosU55
         Registers.ComponentId2.Define(this, 0x05);
         Registers.ComponentId3.Define(this, 0xB1);
 
+        // AXI_LIMIT registers affect AXI bus transactions which we don't simulate
+        Registers.AxiLimit0.Define(this)
+            .WithIgnoredBits(0, 32);
+        Registers.AxiLimit1.Define(this)
+            .WithIgnoredBits(0, 32);
+        Registers.AxiLimit2.Define(this)
+            .WithIgnoredBits(0, 32);
+        Registers.AxiLimit3.Define(this)
+            .WithIgnoredBits(0, 32);
+
+        // REGIONCFG affects AXI transaction budgets which we don't simulate
+        Registers.RegionConfig.Define(this)
+            .WithIgnoredBits(0, 32);
+
         Registers.BasePointer0.DefineMany(this, BasePointerCount,
             (register, index) =>
             {
@@ -117,8 +131,6 @@ public partial class ARM_EthosU55
             lockValue.Value = value;
         }
     }
-
-    private uint SharedBufferSizeInKilobytes => (uint)(sharedBuffer.Length / 1024);
 
     private IValueRegisterField lockValue = null!;
 

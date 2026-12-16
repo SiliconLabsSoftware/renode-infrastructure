@@ -26,13 +26,14 @@ namespace Antmicro.Renode.Peripherals.Wireless
 {
     public class SiLabs_xG301_LPW : IBusPeripheral, IRadio, ISiLabs_ProtocolTimer, ISiLabs_PacketTraceSniffer
     {
-        public SiLabs_xG301_LPW(Machine machine, CV32E40P sequencer = null, ISiLabs_RvConfig sequencerConfig = null, SiLabs_BUFC_5 bufferController = null, SiLabs_SYSRTC_2 sysrtc = null)
+        public SiLabs_xG301_LPW(Machine machine, CV32E40P sequencer, CV32E40P fswCpu, ISiLabs_RvConfig sequencerConfig, SiLabs_BUFC_5 bufferController, SiLabs_SYSRTC_2 sysrtc)
         {
             random = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
             this.machine = machine;
             this.sequencer = sequencer;
             this.sequencerConfig = sequencerConfig;
             this.bufferController = bufferController;
+            this.fswCpu = fswCpu;
 
             proTimer = new LimitTimer(machine.ClockSource, MicrosecondFrequency, this, "protimer", 0xFFFFUL, direction: Direction.Ascending,
                                       enabled: false, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
@@ -57,6 +58,14 @@ namespace Antmicro.Renode.Peripherals.Wireless
             rxTimer = new LimitTimer(machine.ClockSource, MicrosecondFrequency, this, "rxtimer", 0xFFFFUL, direction: Direction.Ascending,
                                      enabled: false, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
             rxTimer.LimitReached += RAC_RxTimerLimitReached;
+
+            hopTimer = new LimitTimer(machine.ClockSource, MicrosecondFrequency, this, "hoptimer", 1, direction: Direction.Ascending,
+                                      enabled: false, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
+            hopTimer.LimitReached += MODEM_HopTimerLimitReached;
+
+            noiseTimer = new LimitTimer(machine.ClockSource, MicrosecondFrequency, this, "noisetimer", 1, direction: Direction.Ascending,
+                                        enabled: false, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
+            noiseTimer.LimitReached += MODEM_NoiseWindowTimerLimitReached;
 
             FrameControllerPrioritizedIRQ = new GPIO();
             FrameControllerIRQ = new GPIO();
@@ -89,6 +98,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
             SeqSoftware0IRQ = new GPIO();
             SeqSoftware1IRQ = new GPIO();
 
+            FswMailboxIRQ = new GPIO();
+            FswProtocolTimerIRQ = new GPIO();
+            FswAutomaticGainControlIRQ = new GPIO();
+            FswModulatorDemodulatorIRQ = new GPIO();
+            FswFrameControllerIRQ = new GPIO();
+            FswRadioControllerIRQ = new GPIO();
+            FswSynthesizerIRQ = new GPIO();
+            FswSoftware0IRQ = new GPIO();
+            FswSoftware1IRQ = new GPIO();
+
             FRC_frameDescriptor = new FRC_FrameDescriptor[FRC_NumberOfFrameDescriptors];
             for(var idx = 0u; idx < FRC_NumberOfFrameDescriptors; ++idx)
             {
@@ -114,11 +133,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
             }
             field_235 = new IValueRegisterField[PROTIMER_NumberOfListenBeforeTalkRandomBackoffValues];
 
-            if(sysrtc != null)
-            {
-                sysrtc.CompareMatchGroup1Channel0 += () => PROTIMER_RtcCapture(0);
-                sysrtc.CompareMatchGroup1Channel1 += () => PROTIMER_RtcCapture(1);
-            }
+            sysrtc.CompareMatchGroup1Channel0 += () => PROTIMER_RtcCapture(0);
+            sysrtc.CompareMatchGroup1Channel1 += () => PROTIMER_RtcCapture(1);
 
             frameControllerRegistersCollection = BuildFrameControllerRegistersCollection();
             cyclicRedundancyCheckRegistersCollection = BuildCyclicRedundancyCheckRegistersCollection();
@@ -134,15 +150,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
             InterferenceQueue.InterferenceQueueChanged += InteferenceQueueChangedCallback;
 
-            if(sequencer != null)
+            sequencer.AddHookAtWfiStateChange(isInWfi =>
             {
-                sequencer.AddHookAtWfiStateChange(isInWfi =>
-                {
-                    RAC_sequencerInWfi = isInWfi;
-                    RAC_UpdateEm1pRequest();
-                    RAC_UpdateQChannel();
-                });
-            }
+                RAC_sequencerInWfi = isInWfi;
+                RAC_UpdateEm1pRequest();
+                RAC_UpdateQChannel();
+            });
         }
 
         [ConnectionRegion("frc_s")]
@@ -723,6 +736,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
             RAC_previous3RadioState = Enumeration_AB.EnumerationABValue0;
             RAC_dcCalDone = false;
             RAC_paOutputLevelRamping = false;
+            RAC_sequencerInWfi = false;
+            RAC_sequencerPoweredDown = false;
+            RAC_sequencerResetPending = false;
+            RAC_txAbortPending = false;
+            RAC_demodDisabled = false;
+            RAC_fswResumeOnClockEnable = false;
 
             PROTIMER_baseCounterValue = 0;
             PROTIMER_wrapCounterValue = 0;
@@ -738,10 +757,18 @@ namespace Antmicro.Renode.Peripherals.Wireless
             PROTIMER_rtcWait = false;
 
             MODEM_txRampingDoneInterrupt = true;
+            MODEM_hopSuspended = false;
+            MODEM_hopMuteActive = false;
+            MODEM_hopPhase = Enumeration_AH.EnumerationAHValue0;
+            MODEM_noiseWindowActive = false;
+            MODEM_joiningAfterDemodEnable = false;
 
             AGC_rssiFirstRead = true;
             AGC_rssiStartCommandOngoing = false;
             AGC_rssiStartCommandFromProtimer = false;
+            AGC_RssiIntegerPart = AGC_RssiInvalid;
+            AGC_rssiLastRead = AGC_RssiInvalid;
+            AGC_rssiSecondLastRead = AGC_RssiInvalid;
 
             SYNTH_state = Enumeration_AF.EnumerationAFValue0;
 
@@ -755,11 +782,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
             synthTimer.Enabled = false;
             txTimer.Enabled = false;
             rxTimer.Enabled = false;
+            hopTimer.Enabled = false;
+            noiseTimer.Enabled = false;
 
             sequencer.IsHalted = true;
-            RAC_sequencerInWfi = false;
-            RAC_sequencerPoweredDown = false;
-            RAC_sequencerResetPending = false;
+            fswCpu.IsHalted = true;
 
             RAC_UpdateRadioStateMachine(Enumeration_AC.EnumerationACValue1);
 
@@ -775,6 +802,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
             rfMailboxRegistersCollection.Reset();
             fswMailboxRegistersCollection.Reset();
 
+            MODEM_DropHopShadows();
+
             RAC_UpdateEm1pRequest();
             RAC_UpdateQChannel();
             UpdateInterrupts();
@@ -787,9 +816,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 FRC_CheckPacketCaptureBufferThreshold();
 
                 var irq = ((field_312.Value && field_313.Value)
-                           || (field_366.Value && field_367.Value));
+                           || (field_366.Value && field_367.Value)
+                           || (field_487.Value && field_488.Value)
+                           || (field_489.Value && field_490.Value)
+                           || (field_485.Value && field_486.Value));
                 if(LogInterrupts && irq)
                 {
+                    var IF = 0U;
+                    var IEN = 0U;
+                    radioControllerRegistersCollection.TryRead((long)Registers_I.RegI_8, out IF);
+                    radioControllerRegistersCollection.TryRead((long)Registers_I.RegI_9, out IEN);
                 }
                 RadioControllerRadioStateMachineIRQ.Set(irq);
 
@@ -875,7 +911,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
                        || (field_13.Value && field_14.Value)
                        || (field_15.Value && field_16.Value)
                        || (field_18.Value && field_19.Value)
-                       || (field_6.Value && field_7.Value));
+                       || (field_6.Value && field_7.Value)
+                       || (field_426.Value && field_427.Value)
+                       || (field_423.Value && field_424.Value)
+                       || (field_436.Value && field_437.Value));
                 if(LogInterrupts && irq)
                 {
                     var interruptFlag = 0U;
@@ -915,7 +954,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 }
                 Lpw0PortalIRQ.Set(irq);
 
-                if(sequencer == null || sequencer.IsHalted)
+                if(sequencer.IsHalted)
                 {
                     return;
                 }
@@ -1003,7 +1042,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
                        || (field_30.Value && field_31.Value)
                        || (field_32.Value && field_33.Value)
                        || (field_34.Value && field_35.Value)
-                       || (field_28.Value && field_29.Value));
+                       || (field_28.Value && field_29.Value)
+                       || (field_432.Value && field_433.Value)
+                       || (field_430.Value && field_431.Value)
+                       || (field_434.Value && field_435.Value));
                 if(LogInterrupts && irq)
                 {
                     var interruptFlag = 0U;
@@ -1059,6 +1101,33 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     rfMailboxRegistersCollection.TryRead((long)Registers_J.RegJ_6, out interruptEnable);
                 }
                 SeqRfMailboxIRQ.Set(irq);
+
+                irq = false;
+                for(index = 0; index < FSWMAILBOX_MessageNumber; index++)
+                {
+                    irq |= field_147[index].Value && field_148[index].Value;
+                }
+                FswMailboxIRQ.Set(irq);
+
+                irq = (field_442.Value && field_443.Value)
+                   || (field_446.Value && field_447.Value)
+                   || (field_448.Value && field_449.Value)
+                   || (field_450.Value && field_451.Value)
+                   || (field_452.Value && field_453.Value)
+                   || (field_444.Value && field_445.Value);
+                FswModulatorDemodulatorIRQ.Set(irq);
+
+                irq = (field_463.Value && field_464.Value)
+                   || (field_465.Value && field_466.Value)
+                   || (field_471.Value && field_472.Value)
+                   || (field_469.Value && field_470.Value)
+                   || (field_467.Value && field_468.Value)
+                   || (field_473.Value && field_474.Value)
+                   || (field_479.Value && field_480.Value)
+                   || (field_477.Value && field_478.Value)
+                   || (field_481.Value && field_482.Value)
+                   || (field_475.Value && field_476.Value);
+                FswRadioControllerIRQ.Set(irq);
 
                 irq = ((field_364.Value & 0x1) > 0);
                 if(LogInterrupts && irq)
@@ -1490,6 +1559,24 @@ namespace Antmicro.Renode.Peripherals.Wireless
         public GPIO SeqSoftware0IRQ { get; }
 
         public GPIO SeqSoftware1IRQ { get; }
+
+        public GPIO FswMailboxIRQ { get; }
+
+        public GPIO FswProtocolTimerIRQ { get; }
+
+        public GPIO FswAutomaticGainControlIRQ { get; }
+
+        public GPIO FswModulatorDemodulatorIRQ { get; }
+
+        public GPIO FswFrameControllerIRQ { get; }
+
+        public GPIO FswRadioControllerIRQ { get; }
+
+        public GPIO FswSynthesizerIRQ { get; }
+
+        public GPIO FswSoftware0IRQ { get; }
+
+        public GPIO FswSoftware1IRQ { get; }
 
         public event Action<IRadio, byte[]> FrameSent;
 
@@ -1959,36 +2046,36 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(1, 31)
                 },
                 {(long)Registers_A.RegA_3, new DoubleWordRegister(this)
-                    .WithValueField(0, 6, name: "REG_A_3_FIELD_1")
-                    .WithFlag(6, name: "REG_A_3_FIELD_2")
-                    .WithFlag(7, name: "REG_A_3_FIELD_3")
-                    .WithFlag(8, name: "REG_A_3_FIELD_4")
-                    .WithFlag(9, name: "REG_A_3_FIELD_5")
+                    .WithValueField(0, 6, FieldMode.Read, name: "REG_A_3_FIELD_1")
+                    .WithFlag(6, FieldMode.Read, name: "REG_A_3_FIELD_2")
+                    .WithFlag(7, FieldMode.Read, name: "REG_A_3_FIELD_3")
+                    .WithFlag(8, FieldMode.Read, name: "REG_A_3_FIELD_4")
+                    .WithFlag(9, FieldMode.Read, name: "REG_A_3_FIELD_5")
                     .WithFlag(10, out field_1, FieldMode.Read, name: "REG_A_3_FIELD_6")
-                    .WithFlag(11, name: "REG_A_3_FIELD_7")
-                    .WithValueField(12, 4, name: "REG_A_3_FIELD_8")
-                    .WithValueField(16, 4, name: "REG_A_3_FIELD_9")
-                    .WithValueField(20, 5, name: "REG_A_3_FIELD_10")
-                    .WithValueField(25, 2, name: "REG_A_3_FIELD_11")
+                    .WithFlag(11, FieldMode.Read, name: "REG_A_3_FIELD_7")
+                    .WithValueField(12, 4, FieldMode.Read, name: "REG_A_3_FIELD_8")
+                    .WithValueField(16, 4, FieldMode.Read, name: "REG_A_3_FIELD_9")
+                    .WithValueField(20, 5, FieldMode.Read, name: "REG_A_3_FIELD_10")
+                    .WithValueField(25, 2, FieldMode.Read, name: "REG_A_3_FIELD_11")
                     .WithReservedBits(27, 5)
                 },
                 {(long)Registers_A.RegA_4, new DoubleWordRegister(this)
-                    .WithValueField(0, 8, name: "REG_A_4_FIELD_1")
+                    .WithValueField(0, 8, FieldMode.Read, name: "REG_A_4_FIELD_1")
                     .WithReservedBits(8, 1)
-                    .WithValueField(9, 4, name: "REG_A_4_FIELD_2")
-                    .WithValueField(13, 2, name: "REG_A_4_FIELD_3")
-                    .WithEnumField<DoubleWordRegister, Enumeration_C>(15, 3, out field_23, name: "REG_A_4_FIELD_4")
-                    .WithValueField(18, 12, name: "REG_A_4_FIELD_5")
+                    .WithValueField(9, 4, FieldMode.Read, name: "REG_A_4_FIELD_2")
+                    .WithValueField(13, 2, FieldMode.Read, name: "REG_A_4_FIELD_3")
+                    .WithEnumField<DoubleWordRegister, Enumeration_C>(15, 3, out field_23, FieldMode.Read, name: "REG_A_4_FIELD_4")
+                    .WithValueField(18, 12, FieldMode.Read, name: "REG_A_4_FIELD_5")
                     .WithReservedBits(30, 2)
                 },
                 {(long)Registers_A.RegA_18, new DoubleWordRegister(this)
                   .WithFlag(0, out field_24, name: "REG_A_18_FIELD_1")
                   .WithReservedBits(1, 1)
                   .WithFlag(2, out field_2, name: "REG_A_18_FIELD_2")
-                  .WithFlag(3, name: "REG_A_18_FIELD_3")
-                  .WithFlag(4, name: "REG_A_18_FIELD_4")
+                  .WithFlag(3, out field_426, name: "REG_A_18_FIELD_3")
+                  .WithFlag(4, out field_423, name: "REG_A_18_FIELD_4")
                   .WithFlag(5, out field_13, name: "REG_A_18_FIELD_5")
-                  .WithFlag(6, name: "REG_A_18_FIELD_6")
+                  .WithFlag(6, out field_436, name: "REG_A_18_FIELD_6")
                   .WithReservedBits(7, 1)
                   .WithFlag(8, name: "REG_A_18_FIELD_7")
                   .WithFlag(9, name: "REG_A_18_FIELD_8")
@@ -2001,15 +2088,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
                   .WithFlag(16, name: "REG_A_18_FIELD_15")
                   .WithFlag(17, name: "REG_A_18_FIELD_16")
                   .WithReservedBits(18, 14)
+                  .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_A.RegA_19, new DoubleWordRegister(this)
                   .WithFlag(0, out field_25, name: "REG_A_19_FIELD_1")
                   .WithReservedBits(1, 1)
                   .WithFlag(2, out field_3, name: "REG_A_19_FIELD_2")
-                  .WithFlag(3, name: "REG_A_19_FIELD_3")
-                  .WithFlag(4, name: "REG_A_19_FIELD_4")
+                  .WithFlag(3, out field_427, name: "REG_A_19_FIELD_3")
+                  .WithFlag(4, out field_424, name: "REG_A_19_FIELD_4")
                   .WithFlag(5, out field_14, name: "REG_A_19_FIELD_5")
-                  .WithFlag(6, name: "REG_A_19_FIELD_6")
+                  .WithFlag(6, out field_437, name: "REG_A_19_FIELD_6")
                   .WithReservedBits(7, 1)
                   .WithFlag(8, name: "REG_A_19_FIELD_7")
                   .WithFlag(9, name: "REG_A_19_FIELD_8")
@@ -2022,15 +2110,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
                   .WithFlag(16, name: "REG_A_19_FIELD_15")
                   .WithFlag(17, name: "REG_A_19_FIELD_16")
                   .WithReservedBits(18, 14)
+                  .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_A.RegA_44, new DoubleWordRegister(this)
                   .WithFlag(0, out field_36, name: "REG_A_44_FIELD_1")
                   .WithReservedBits(1, 1)
                   .WithFlag(2, out field_26, name: "REG_A_44_FIELD_2")
-                  .WithFlag(3, name: "REG_A_44_FIELD_3")
-                  .WithFlag(4, name: "REG_A_44_FIELD_4")
+                  .WithFlag(3, out field_432, name: "REG_A_44_FIELD_3")
+                  .WithFlag(4, out field_430, name: "REG_A_44_FIELD_4")
                   .WithFlag(5, out field_30, name: "REG_A_44_FIELD_5")
-                  .WithFlag(6, name: "REG_A_44_FIELD_6")
+                  .WithFlag(6, out field_434, name: "REG_A_44_FIELD_6")
                   .WithReservedBits(7, 1)
                   .WithFlag(8, name: "REG_A_44_FIELD_7")
                   .WithFlag(9, name: "REG_A_44_FIELD_8")
@@ -2043,15 +2132,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
                   .WithFlag(16, name: "REG_A_44_FIELD_15")
                   .WithFlag(17, name: "REG_A_44_FIELD_16")
                   .WithReservedBits(18, 14)
+                  .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_A.RegA_45, new DoubleWordRegister(this)
                   .WithFlag(0, out field_37, name: "REG_A_45_FIELD_1")
                   .WithReservedBits(1, 1)
                   .WithFlag(2, out field_27, name: "REG_A_45_FIELD_2")
-                  .WithFlag(3, name: "REG_A_45_FIELD_3")
-                  .WithFlag(4, name: "REG_A_45_FIELD_4")
+                  .WithFlag(3, out field_433, name: "REG_A_45_FIELD_3")
+                  .WithFlag(4, out field_431, name: "REG_A_45_FIELD_4")
                   .WithFlag(5, out field_31, name: "REG_A_45_FIELD_5")
-                  .WithFlag(6, name: "REG_A_45_FIELD_6")
+                  .WithFlag(6, out field_435, name: "REG_A_45_FIELD_6")
                   .WithReservedBits(7, 1)
                   .WithFlag(8, name: "REG_A_45_FIELD_7")
                   .WithFlag(9, name: "REG_A_45_FIELD_8")
@@ -2064,6 +2154,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                   .WithFlag(16, name: "REG_A_45_FIELD_15")
                   .WithFlag(17, name: "REG_A_45_FIELD_16")
                   .WithReservedBits(18, 14)
+                  .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_A.RegA_42, new DoubleWordRegister(this)
                   .WithValueField(0, 4, out field_8, name: "REG_A_42_FIELD_1")
@@ -2189,9 +2280,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(31, 1)
                 },
                 {(long)Registers_A.RegA_16, new DoubleWordRegister(this)
-                    .WithValueField(0, 8, name: "REG_A_16_FIELD_1")
-                    .WithValueField(8, 8, name: "REG_A_16_FIELD_2")
-                    .WithFlag(16, name: "REG_A_16_FIELD_3")
+                    .WithValueField(0, 8, out field_428, name: "REG_A_16_FIELD_1")
+                    .WithValueField(8, 8, out field_425, name: "REG_A_16_FIELD_2")
+                    .WithFlag(16, out field_429, name: "REG_A_16_FIELD_3")
                     .WithValueField(17, 4, name: "REG_A_16_FIELD_4")
                     .WithValueField(21, 8, name: "REG_A_16_FIELD_5")
                     .WithFlag(29, name: "REG_A_16_FIELD_6")
@@ -2342,7 +2433,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 {(long)Registers_A.RegA_43, new DoubleWordRegister(this)
                     .WithFlag(0, name: "REG_A_43_FIELD_1")
                     .WithFlag(1, name: "REG_A_43_FIELD_2")
-                    .WithFlag(2, name: "REG_A_43_FIELD_3")
+                    .WithFlag(2, FieldMode.Read, valueProviderCallback: _ => field_436.Value, name: "REG_A_43_FIELD_3")
                     .WithFlag(3, name: "REG_A_43_FIELD_4")
                     .WithReservedBits(4, 28)
                 },
@@ -2423,7 +2514,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(3, name: "REG_A_57_FIELD_3")
                     .WithFlag(4, name: "REG_A_57_FIELD_4")
                     .WithFlag(5, name: "REG_A_57_FIELD_5")
-                    .WithFlag(6, name: "REG_A_57_FIELD_6")
+                    .WithFlag(6, out field_421, name: "REG_A_57_FIELD_6")
                     .WithReservedBits(7, 1)
                     .WithFlag(8, name: "REG_A_57_FIELD_7")
                     .WithFlag(9, name: "REG_A_57_FIELD_8")
@@ -2444,7 +2535,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(3, name: "REG_A_58_FIELD_3")
                     .WithFlag(4, name: "REG_A_58_FIELD_4")
                     .WithFlag(5, name: "REG_A_58_FIELD_5")
-                    .WithFlag(6, name: "REG_A_58_FIELD_6")
+                    .WithFlag(6, out field_422, name: "REG_A_58_FIELD_6")
                     .WithReservedBits(7, 1)
                     .WithFlag(8, name: "REG_A_58_FIELD_7")
                     .WithFlag(9, name: "REG_A_58_FIELD_8")
@@ -2875,22 +2966,22 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(4, name: "REG_G_81_FIELD_4")
                     .WithFlag(5, name: "REG_G_81_FIELD_5")
                     .WithReservedBits(6, 25)
-                    .WithFlag(31, name: "REG_G_81_FIELD_6")
+                    .WithFlag(31, FieldMode.Set, writeCallback: (_, value) => { if(value) MODEM_HoppingStart(); }, name: "REG_G_81_FIELD_6")
                 },
                 {(long)Registers_G.RegG_11, new DoubleWordRegister(this)
                     .WithEnumField<DoubleWordRegister, MODEM_DemodulatorState>(0, 3, out field_161, FieldMode.Read, name: "REG_G_11_FIELD_1")
-                    .WithFlag(3, name: "REG_G_11_FIELD_2")
+                    .WithFlag(3, FieldMode.Read, name: "REG_G_11_FIELD_2")
                     .WithValueField(4, 2, out field_167, FieldMode.Read, name: "REG_G_11_FIELD_3")
-                    .WithFlag(6, name: "REG_G_11_FIELD_4")
-                    .WithFlag(7, name: "REG_G_11_FIELD_5")
-                    .WithFlag(8, name: "REG_G_11_FIELD_6")
-                    .WithFlag(9, name: "REG_G_11_FIELD_7")
-                    .WithFlag(10, name: "REG_G_11_FIELD_8")
-                    .WithFlag(11, name: "REG_G_11_FIELD_9")
-                    .WithFlag(12, name: "REG_G_11_FIELD_10")
-                    .WithValueField(13, 3, name: "REG_G_11_FIELD_11")
-                    .WithValueField(16, 8, name: "REG_G_11_FIELD_12")
-                    .WithValueField(24, 8, name: "REG_G_11_FIELD_13")
+                    .WithFlag(6, FieldMode.Read, name: "REG_G_11_FIELD_4")
+                    .WithFlag(7, FieldMode.Read, name: "REG_G_11_FIELD_5")
+                    .WithFlag(8, FieldMode.Read, name: "REG_G_11_FIELD_6")
+                    .WithFlag(9, FieldMode.Read, name: "REG_G_11_FIELD_7")
+                    .WithFlag(10, FieldMode.Read, name: "REG_G_11_FIELD_8")
+                    .WithFlag(11, FieldMode.Read, name: "REG_G_11_FIELD_9")
+                    .WithFlag(12, FieldMode.Read, name: "REG_G_11_FIELD_10")
+                    .WithValueField(13, 3, FieldMode.Read, name: "REG_G_11_FIELD_11")
+                    .WithValueField(16, 8, FieldMode.Read, name: "REG_G_11_FIELD_12")
+                    .WithValueField(24, 8, FieldMode.Read, name: "REG_G_11_FIELD_13")
                 },
                 {(long)Registers_G.RegG_12, new DoubleWordRegister(this)
                     .WithValueField(0, 8, FieldMode.Read, name: "REG_G_12_FIELD_1")
@@ -3286,10 +3377,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(30, 2)
                 },
                 {(long)Registers_G.RegG_61, new DoubleWordRegister(this, 0x000000FC)
-                    .WithValueField(0, 10, name: "REG_G_61_FIELD_1")
+                    .WithValueField(0, 10, out field_438, name: "REG_G_61_FIELD_1")
                     .WithReservedBits(10, 2)
-                    .WithValueField(12, 15, name: "REG_G_61_FIELD_2")
-                    .WithFlag(27, name: "REG_G_61_FIELD_3")
+                    .WithValueField(12, 15, out field_457, writeCallback: (oldValue, newValue) => MODEM_ShadowValue(field_457, oldValue, newValue, ref MODEM_shadowSrcRatio2, ref MODEM_shadowSrcRatio2Valid), name: "REG_G_61_FIELD_2")
+                    .WithFlag(27, out field_456, name: "REG_G_61_FIELD_3")
                     .WithValueField(28, 2, name: "REG_G_61_FIELD_4")
                     .WithReservedBits(30, 1)
                     .WithFlag(31, name: "REG_G_61_FIELD_5")
@@ -3324,12 +3415,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(28, 4)
                 },
                 {(long)Registers_G.RegG_63, new DoubleWordRegister(this)
-                    .WithValueField(0, 20, name: "REG_G_63_FIELD_1")
+                    .WithValueField(0, 20, out field_439, writeCallback: (oldValue, newValue) => MODEM_ShadowValue(field_439, oldValue, newValue, ref MODEM_shadowDigmixFrequency, ref MODEM_shadowDigmixFrequencyValid), name: "REG_G_63_FIELD_1")
                     .WithFlag(20, name: "REG_G_63_FIELD_2")
                     .WithFlag(21, name: "REG_G_63_FIELD_3")
                     .WithFlag(22, name: "REG_G_63_FIELD_4")
                     .WithValueField(23, 2, name: "REG_G_63_FIELD_5")
-                    .WithValueField(25, 2, name: "REG_G_63_FIELD_6")
+                    .WithValueField(25, 2, out field_455, name: "REG_G_63_FIELD_6")
                     .WithFlag(27, name: "REG_G_63_FIELD_7")
                     .WithFlag(28, name: "REG_G_63_FIELD_8")
                     .WithFlag(29, name: "REG_G_63_FIELD_9")
@@ -3528,8 +3619,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 {(long)Registers_G.RegG_92, new DoubleWordRegister(this, 0x00000004)
                     .WithValueField(0, 5, name: "REG_G_92_FIELD_1")
                     .WithReservedBits(5, 5)
-                    .WithValueField(10, 7, name: "REG_G_92_FIELD_2")
-                    .WithValueField(17, 7, name: "REG_G_92_FIELD_3")
+                    .WithValueField(10, 7, out field_440, name: "REG_G_92_FIELD_2")
+                    .WithValueField(17, 7, out field_458, name: "REG_G_92_FIELD_3")
                     .WithReservedBits(24, 6)
                     .WithFlag(30, name: "REG_G_92_FIELD_4")
                     .WithFlag(31, name: "REG_G_92_FIELD_5")
@@ -3704,7 +3795,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(28, name: "REG_G_119_FIELD_12")
                     .WithFlag(29, name: "REG_G_119_FIELD_13")
                     .WithFlag(30, name: "REG_G_119_FIELD_14")
-                    .WithFlag(31, name: "REG_G_119_FIELD_15")
+                    .WithFlag(31, out field_441, writeCallback: (_, value) => { if(!value) { MODEM_StopHopping(); MODEM_DropHopShadows(); } }, name: "REG_G_119_FIELD_15")
                 },
                 {(long)Registers_G.RegG_120, new DoubleWordRegister(this)
                     .WithValueField(0, 9, name: "REG_G_120_FIELD_1")
@@ -3714,7 +3805,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(31, 1)
                 },
                 {(long)Registers_G.RegG_121, new DoubleWordRegister(this)
-                    .WithValueField(0, 2, name: "REG_G_121_FIELD_1")
+                    .WithValueField(0, 2, writeCallback: (_, value) => { if(value != 0) { MODEM_RestartNoiseWindow(); } }, name: "REG_G_121_FIELD_1")
                     .WithValueField(2, 8, name: "REG_G_121_FIELD_2")
                     .WithValueField(10, 5, name: "REG_G_121_FIELD_3")
                     .WithValueField(15, 3, name: "REG_G_121_FIELD_4")
@@ -3772,26 +3863,26 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 },
                 {(long)Registers_G.RegG_127, new DoubleWordRegister(this)
                     .WithReservedBits(0, 31)
-                    .WithFlag(31, name: "REG_G_127_FIELD_1")
+                    .WithFlag(31, out field_454, name: "REG_G_127_FIELD_1")
                 },
                 {(long)Registers_G.RegG_128, new DoubleWordRegister(this)
                     .WithFlag(0, name: "REG_G_128_FIELD_1")
                     .WithFlag(1, name: "REG_G_128_FIELD_2")
                     .WithFlag(2, name: "REG_G_128_FIELD_3")
                     .WithFlag(3, name: "REG_G_128_FIELD_4")
-                    .WithFlag(4, name: "REG_G_128_FIELD_5")
+                    .WithFlag(4, out field_450, name: "REG_G_128_FIELD_5")
                     .WithFlag(5, name: "REG_G_128_FIELD_6")
                     .WithFlag(6, name: "REG_G_128_FIELD_7")
                     .WithFlag(7, name: "REG_G_128_FIELD_8")
                     .WithFlag(8, name: "REG_G_128_FIELD_9")
                     .WithFlag(9, name: "REG_G_128_FIELD_10")
-                    .WithFlag(10, name: "REG_G_128_FIELD_11")
-                    .WithFlag(11, name: "REG_G_128_FIELD_12")
+                    .WithFlag(10, out field_446, name: "REG_G_128_FIELD_11")
+                    .WithFlag(11, out field_448, name: "REG_G_128_FIELD_12")
                     .WithFlag(12, name: "REG_G_128_FIELD_13")
                     .WithFlag(13, name: "REG_G_128_FIELD_14")
                     .WithFlag(14, name: "REG_G_128_FIELD_15")
                     .WithFlag(15, name: "REG_G_128_FIELD_16")
-                    .WithFlag(16, name: "REG_G_128_FIELD_17")
+                    .WithFlag(16, out field_452, name: "REG_G_128_FIELD_17")
                     .WithFlag(17, name: "REG_G_128_FIELD_18")
                     .WithFlag(18, name: "REG_G_128_FIELD_19")
                     .WithFlag(19, name: "REG_G_128_FIELD_20")
@@ -3805,27 +3896,28 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(27, name: "REG_G_128_FIELD_28")
                     .WithFlag(28, name: "REG_G_128_FIELD_29")
                     .WithFlag(29, name: "REG_G_128_FIELD_30")
-                    .WithFlag(30, name: "REG_G_128_FIELD_31")
-                    .WithFlag(31, name: "REG_G_128_FIELD_32")
+                    .WithFlag(30, out field_442, name: "REG_G_128_FIELD_31")
+                    .WithFlag(31, out field_444, name: "REG_G_128_FIELD_32")
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_G.RegG_129, new DoubleWordRegister(this)
                     .WithFlag(0, name: "REG_G_129_FIELD_1")
                     .WithFlag(1, name: "REG_G_129_FIELD_2")
                     .WithFlag(2, name: "REG_G_129_FIELD_3")
                     .WithFlag(3, name: "REG_G_129_FIELD_4")
-                    .WithFlag(4, name: "REG_G_129_FIELD_5")
+                    .WithFlag(4, out field_451, name: "REG_G_129_FIELD_5")
                     .WithFlag(5, name: "REG_G_129_FIELD_6")
                     .WithFlag(6, name: "REG_G_129_FIELD_7")
                     .WithFlag(7, name: "REG_G_129_FIELD_8")
                     .WithFlag(8, name: "REG_G_129_FIELD_9")
                     .WithFlag(9, name: "REG_G_129_FIELD_10")
-                    .WithFlag(10, name: "REG_G_129_FIELD_11")
-                    .WithFlag(11, name: "REG_G_129_FIELD_12")
+                    .WithFlag(10, out field_447, name: "REG_G_129_FIELD_11")
+                    .WithFlag(11, out field_449, name: "REG_G_129_FIELD_12")
                     .WithFlag(12, name: "REG_G_129_FIELD_13")
                     .WithFlag(13, name: "REG_G_129_FIELD_14")
                     .WithFlag(14, name: "REG_G_129_FIELD_15")
                     .WithFlag(15, name: "REG_G_129_FIELD_16")
-                    .WithFlag(16, name: "REG_G_129_FIELD_17")
+                    .WithFlag(16, out field_453, name: "REG_G_129_FIELD_17")
                     .WithFlag(17, name: "REG_G_129_FIELD_18")
                     .WithFlag(18, name: "REG_G_129_FIELD_19")
                     .WithFlag(19, name: "REG_G_129_FIELD_20")
@@ -3839,8 +3931,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(27, name: "REG_G_129_FIELD_28")
                     .WithFlag(28, name: "REG_G_129_FIELD_29")
                     .WithFlag(29, name: "REG_G_129_FIELD_30")
-                    .WithFlag(30, name: "REG_G_129_FIELD_31")
-                    .WithFlag(31, name: "REG_G_129_FIELD_32")
+                    .WithFlag(30, out field_443, name: "REG_G_129_FIELD_31")
+                    .WithFlag(31, out field_445, name: "REG_G_129_FIELD_32")
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_G.RegG_130, new DoubleWordRegister(this)
                     .WithValueField(0, 32, name: "REG_G_130_FIELD_1")
@@ -5205,7 +5298,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(23, out field_362, FieldMode.Read, name: "REG_I_4_FIELD_4")
                     .WithEnumField<DoubleWordRegister, Enumeration_AB>(24, 4, FieldMode.Read, valueProviderCallback: _ => RAC_currentRadioState, name: "REG_I_4_FIELD_5")
                     .WithFlag(28, out field_361, FieldMode.Read, name: "REG_I_4_FIELD_6")
-                    .WithFlag(29, name: "REG_I_4_FIELD_7")
+                    .WithFlag(29, FieldMode.Read, name: "REG_I_4_FIELD_7")
                     .WithFlag(30, FieldMode.Read, valueProviderCallback: _ => RAC_TxEnable, name: "REG_I_4_FIELD_8")
                     .WithFlag(31, FieldMode.Read, valueProviderCallback: _ => RAC_RxEnable, name: "REG_I_4_FIELD_9")
                 },
@@ -5274,8 +5367,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(14, name: "REG_I_5_FIELD_12")
                     .WithFlag(15, name: "REG_I_5_FIELD_13")
                     .WithReservedBits(16, 14)
-                    .WithFlag(30, name: "REG_I_5_FIELD_14")
-                    .WithFlag(31, name: "REG_I_5_FIELD_15")
+                    .WithFlag(30, FieldMode.Set, writeCallback: (_, value) => { if(value) { RAC_SetDemodEnabled(true); } }, name: "REG_I_5_FIELD_14")
+                    .WithFlag(31, FieldMode.Set, writeCallback: (_, value) => { if(value) { RAC_SetDemodEnabled(false); } }, name: "REG_I_5_FIELD_15")
                 },
                 {(long)Registers_I.RegI_7, new DoubleWordRegister(this)
                     .WithEnumField<DoubleWordRegister, Enumeration_AB>(0, 4, out field_308, writeCallback: (_, __) =>
@@ -5283,7 +5376,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                             field_307.Value = true;
                         }, name: "REG_I_7_FIELD_1")
                     .WithReservedBits(4, 28)
-                    .WithChangeCallback((_, __) => RAC_UpdateRadioStateMachine())
+                    .WithWriteCallback((_, __) => RAC_UpdateRadioStateMachine())
                 },
                 {(long)Registers_I.RegI_35, new DoubleWordRegister(this)
                     .WithFlag(0, out field_415, name: "REG_I_35_FIELD_1")
@@ -5301,11 +5394,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 {(long)Registers_I.RegI_8, new DoubleWordRegister(this)
                     .WithFlag(0, out field_312, name: "REG_I_8_FIELD_1")
                     .WithFlag(1, out field_366, name: "REG_I_8_FIELD_2")
-                    .WithFlag(2, name: "REG_I_8_FIELD_3")
-                    .WithFlag(3, name: "REG_I_8_FIELD_4")
+                    .WithFlag(2, out field_487, name: "REG_I_8_FIELD_3")
+                    .WithFlag(3, out field_489, name: "REG_I_8_FIELD_4")
                     .WithFlag(4, name: "REG_I_8_FIELD_5")
                     .WithFlag(5, name: "REG_I_8_FIELD_6")
-                    .WithFlag(6, name: "REG_I_8_FIELD_7")
+                    .WithFlag(6, out field_485, name: "REG_I_8_FIELD_7")
                     .WithReservedBits(7, 1)
                     .WithValueField(8, 24, out field_309, name: "REG_I_8_FIELD_8")
                     .WithChangeCallback((_, __) => UpdateInterrupts())
@@ -5313,11 +5406,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 {(long)Registers_I.RegI_9, new DoubleWordRegister(this)
                     .WithFlag(0, out field_313, name: "REG_I_9_FIELD_1")
                     .WithFlag(1, out field_367, name: "REG_I_9_FIELD_2")
-                    .WithFlag(2, name: "REG_I_9_FIELD_3")
-                    .WithFlag(3, name: "REG_I_9_FIELD_4")
+                    .WithFlag(2, out field_488, name: "REG_I_9_FIELD_3")
+                    .WithFlag(3, out field_490, name: "REG_I_9_FIELD_4")
                     .WithFlag(4, name: "REG_I_9_FIELD_5")
                     .WithFlag(5, name: "REG_I_9_FIELD_6")
-                    .WithFlag(6, name: "REG_I_9_FIELD_7")
+                    .WithFlag(6, out field_486, name: "REG_I_9_FIELD_7")
                     .WithReservedBits(7, 1)
                     .WithValueField(8, 24, out field_310, name: "REG_I_9_FIELD_8")
                     .WithChangeCallback((_, __) => UpdateInterrupts())
@@ -5405,7 +5498,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(25, 7)
                 },
                 {(long)Registers_I.RegI_25, new DoubleWordRegister(this)
-                    .WithValueField(0, 16, name: "REG_I_25_FIELD_1")
+                    .WithValueField(0, 16, FieldMode.Read, name: "REG_I_25_FIELD_1")
                     .WithReservedBits(16, 16)
                 },
                 {(long)Registers_I.RegI_26, new DoubleWordRegister(this)
@@ -5540,46 +5633,48 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(2, 30)
                 },
                 {(long)Registers_I.RegI_14, new DoubleWordRegister(this)
-                    .WithFlag(0, name: "REG_I_14_FIELD_1")
-                    .WithFlag(1, name: "REG_I_14_FIELD_2")
-                    .WithFlag(2, name: "REG_I_14_FIELD_3")
-                    .WithFlag(3, name: "REG_I_14_FIELD_4")
+                    .WithFlag(0, out field_463, name: "REG_I_14_FIELD_1")
+                    .WithFlag(1, out field_483, name: "REG_I_14_FIELD_2")
+                    .WithFlag(2, out field_459, name: "REG_I_14_FIELD_3")
+                    .WithFlag(3, out field_461, name: "REG_I_14_FIELD_4")
                     .WithReservedBits(4, 12)
-                    .WithFlag(16, name: "REG_I_14_FIELD_5")
-                    .WithFlag(17, name: "REG_I_14_FIELD_6")
-                    .WithFlag(18, name: "REG_I_14_FIELD_7")
-                    .WithFlag(19, name: "REG_I_14_FIELD_8")
-                    .WithFlag(20, name: "REG_I_14_FIELD_9")
-                    .WithFlag(21, name: "REG_I_14_FIELD_10")
-                    .WithFlag(22, name: "REG_I_14_FIELD_11")
-                    .WithFlag(23, name: "REG_I_14_FIELD_12")
-                    .WithFlag(24, name: "REG_I_14_FIELD_13")
+                    .WithFlag(16, out field_465, name: "REG_I_14_FIELD_5")
+                    .WithFlag(17, out field_471, name: "REG_I_14_FIELD_6")
+                    .WithFlag(18, out field_469, name: "REG_I_14_FIELD_7")
+                    .WithFlag(19, out field_467, name: "REG_I_14_FIELD_8")
+                    .WithFlag(20, out field_473, name: "REG_I_14_FIELD_9")
+                    .WithFlag(21, out field_479, name: "REG_I_14_FIELD_10")
+                    .WithFlag(22, out field_477, name: "REG_I_14_FIELD_11")
+                    .WithFlag(23, out field_481, name: "REG_I_14_FIELD_12")
+                    .WithFlag(24, out field_475, name: "REG_I_14_FIELD_13")
                     .WithReservedBits(25, 3)
                     .WithFlag(28, name: "REG_I_14_FIELD_14")
                     .WithFlag(29, name: "REG_I_14_FIELD_15")
                     .WithFlag(30, name: "REG_I_14_FIELD_16")
                     .WithFlag(31, name: "REG_I_14_FIELD_17")
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_I.RegI_15, new DoubleWordRegister(this)
-                    .WithFlag(0, name: "REG_I_15_FIELD_1")
-                    .WithFlag(1, name: "REG_I_15_FIELD_2")
-                    .WithFlag(2, name: "REG_I_15_FIELD_3")
-                    .WithFlag(3, name: "REG_I_15_FIELD_4")
+                    .WithFlag(0, out field_464, name: "REG_I_15_FIELD_1")
+                    .WithFlag(1, out field_484, name: "REG_I_15_FIELD_2")
+                    .WithFlag(2, out field_460, name: "REG_I_15_FIELD_3")
+                    .WithFlag(3, out field_462, name: "REG_I_15_FIELD_4")
                     .WithReservedBits(4, 12)
-                    .WithFlag(16, name: "REG_I_15_FIELD_5")
-                    .WithFlag(17, name: "REG_I_15_FIELD_6")
-                    .WithFlag(18, name: "REG_I_15_FIELD_7")
-                    .WithFlag(19, name: "REG_I_15_FIELD_8")
-                    .WithFlag(20, name: "REG_I_15_FIELD_9")
-                    .WithFlag(21, name: "REG_I_15_FIELD_10")
-                    .WithFlag(22, name: "REG_I_15_FIELD_11")
-                    .WithFlag(23, name: "REG_I_15_FIELD_12")
-                    .WithFlag(24, name: "REG_I_15_FIELD_13")
+                    .WithFlag(16, out field_466, name: "REG_I_15_FIELD_5")
+                    .WithFlag(17, out field_472, name: "REG_I_15_FIELD_6")
+                    .WithFlag(18, out field_470, name: "REG_I_15_FIELD_7")
+                    .WithFlag(19, out field_468, name: "REG_I_15_FIELD_8")
+                    .WithFlag(20, out field_474, name: "REG_I_15_FIELD_9")
+                    .WithFlag(21, out field_480, name: "REG_I_15_FIELD_10")
+                    .WithFlag(22, out field_478, name: "REG_I_15_FIELD_11")
+                    .WithFlag(23, out field_482, name: "REG_I_15_FIELD_12")
+                    .WithFlag(24, out field_476, name: "REG_I_15_FIELD_13")
                     .WithReservedBits(25, 3)
                     .WithFlag(28, name: "REG_I_15_FIELD_14")
                     .WithFlag(29, name: "REG_I_15_FIELD_15")
                     .WithFlag(30, name: "REG_I_15_FIELD_16")
                     .WithFlag(31, name: "REG_I_15_FIELD_17")
+                    .WithChangeCallback((_, __) => UpdateInterrupts())
                 },
                 {(long)Registers_I.RegI_20, new DoubleWordRegister(this, 0x00000006)
                     .WithFlag(0, name: "REG_I_20_FIELD_1")
@@ -6432,8 +6527,28 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(9, 23)
                 },
                 {(long)Registers_I.RegI_139, new DoubleWordRegister(this, 0x00000001)
-                    .WithFlag(0, name: "REG_I_139_FIELD_1")
-                    .WithFlag(1, name: "REG_I_139_FIELD_2")
+                    .WithFlag(0, writeCallback: (_, value) =>
+                    {
+                        if(value)
+                        {
+                            RAC_fswResumeOnClockEnable |= !fswCpu.IsHalted;
+                            fswCpu.IsHalted = true;
+                            fswCpu.Pause();
+                        }
+                        else if(RAC_fswResumeOnClockEnable)
+                        {
+                            RAC_fswResumeOnClockEnable = false;
+                            fswCpu.IsHalted = false;
+                            fswCpu.Resume();
+                        }
+                    }, name: "REG_I_139_FIELD_1")
+                    .WithFlag(1, FieldMode.Write, writeCallback: (_, value) =>
+                    {
+                        if(value)
+                        {
+                            RAC_ResetFswCpu();
+                        }
+                    }, name: "REG_I_139_FIELD_2")
                     .WithReservedBits(2, 30)
                 },
                 {(long)Registers_I.RegI_140, new DoubleWordRegister(this)
@@ -6536,15 +6651,15 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(11, 21)
                 },
                 {(long)Registers_K.RegK_9, new DoubleWordRegister(this)
-                    .WithFlag(0, name: "REG_K_9_FIELD_1")
+                    .WithFlag(0, FieldMode.Read, name: "REG_K_9_FIELD_1")
                     .WithFlag(1, out field_381, FieldMode.Read, name: "REG_K_9_FIELD_2")
                     .WithFlag(2, FieldMode.Read, valueProviderCallback: _ => (SYNTH_state == Enumeration_AF.EnumerationAFValue1), name: "REG_K_9_FIELD_3")
-                    .WithFlag(3, name: "REG_K_9_FIELD_4")
-                    .WithValueField(4, 13, name: "REG_K_9_FIELD_5")
+                    .WithFlag(3, FieldMode.Read, name: "REG_K_9_FIELD_4")
+                    .WithValueField(4, 13, FieldMode.Read, name: "REG_K_9_FIELD_5")
                     .WithReservedBits(17, 15)
                 },
                 {(long)Registers_K.RegK_13, new DoubleWordRegister(this)
-                    .WithValueField(0, 28, out field_380, writeCallback: (_, __) => TryAcquireOnAirFrames(), name: "REG_K_13_FIELD_1")
+                    .WithValueField(0, 28, out field_380, writeCallback: SYNTH_FrequencyWritten, name: "REG_K_13_FIELD_1")
                     .WithReservedBits(28, 4)
                 },
                 {(long)Registers_K.RegK_15, new DoubleWordRegister(this, 0x001)
@@ -6778,7 +6893,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 },
                 {(long)Registers_K.RegK_39, new DoubleWordRegister(this, 0x00000040)
                     .WithFlag(0, name: "REG_K_39_FIELD_1")
-                    .WithValueField(1, 6, name: "REG_K_39_FIELD_2")
+                    .WithValueField(1, 6, out field_491, writeCallback: (oldValue, newValue) => MODEM_ShadowValue(field_491, oldValue, newValue, ref SYNTH_shadowHoppingCapacitance, ref SYNTH_shadowHoppingCapacitanceValid), name: "REG_K_39_FIELD_2")
                     .WithValueField(7, 4, name: "REG_K_39_FIELD_3")
                     .WithValueField(11, 3, name: "REG_K_39_FIELD_4")
                     .WithValueField(14, 2, name: "REG_K_39_FIELD_5")
@@ -6892,24 +7007,24 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(1, 31)
                 },
                 {(long)Registers_C.RegC_3, new DoubleWordRegister(this)
-                    .WithValueField(0, 5, name: "REG_C_3_FIELD_1")
+                    .WithValueField(0, 5, FieldMode.Read, name: "REG_C_3_FIELD_1")
                     .WithFlag(5, out field_59, FieldMode.Read, name: "REG_C_3_FIELD_2")
                     .WithFlag(6, out field_58, FieldMode.Read, name: "REG_C_3_FIELD_3")
-                    .WithFlag(7, name: "REG_C_3_FIELD_4")
+                    .WithFlag(7, FieldMode.Read, name: "REG_C_3_FIELD_4")
                     .WithFlag(8, out field_109, FieldMode.Read, name: "REG_C_3_FIELD_5")
                     .WithFlag(9, FieldMode.Read, valueProviderCallback: _ => FRC_frameOk, name: "REG_C_3_FIELD_6")
                     .WithFlag(10, FieldMode.Read, valueProviderCallback: _ => FRC_rxAbortInProgress, name: "REG_C_3_FIELD_7")
-                    .WithFlag(11, name: "REG_C_3_FIELD_8")
-                    .WithFlag(12, name: "REG_C_3_FIELD_9")
-                    .WithFlag(13, name: "REG_C_3_FIELD_10")
-                    .WithFlag(14, name: "REG_C_3_FIELD_11")
-                    .WithFlag(15, name: "REG_C_3_FIELD_12")
-                    .WithFlag(16, name: "REG_C_3_FIELD_13")
-                    .WithFlag(17, name: "REG_C_3_FIELD_14")
+                    .WithFlag(11, FieldMode.Read, name: "REG_C_3_FIELD_8")
+                    .WithFlag(12, FieldMode.Read, name: "REG_C_3_FIELD_9")
+                    .WithFlag(13, FieldMode.Read, name: "REG_C_3_FIELD_10")
+                    .WithFlag(14, FieldMode.Read, name: "REG_C_3_FIELD_11")
+                    .WithFlag(15, FieldMode.Read, name: "REG_C_3_FIELD_12")
+                    .WithFlag(16, FieldMode.Read, name: "REG_C_3_FIELD_13")
+                    .WithFlag(17, FieldMode.Read, name: "REG_C_3_FIELD_14")
                     .WithFlag(18, FieldMode.Read, valueProviderCallback: _ => FRC_frameLengthError, name: "REG_C_3_FIELD_15")
-                    .WithFlag(19, name: "REG_C_3_FIELD_16")
-                    .WithValueField(20, 5, out field_71, name: "REG_C_3_FIELD_17")
-                    .WithFlag(25, name: "REG_C_3_FIELD_18")
+                    .WithFlag(19, FieldMode.Read, name: "REG_C_3_FIELD_16")
+                    .WithValueField(20, 5, out field_71, FieldMode.Read, name: "REG_C_3_FIELD_17")
+                    .WithFlag(25, FieldMode.Read, name: "REG_C_3_FIELD_18")
                     .WithFlag(26, FieldMode.Read, valueProviderCallback: _ => FRC_crcErrorTolerated, name: "REG_C_3_FIELD_19")
                     .WithReservedBits(27, 5)
                 },
@@ -7590,6 +7705,48 @@ namespace Antmicro.Renode.Peripherals.Wireless
             return new DoubleWordRegisterCollection(this, registerDictionary);
         }
 
+        private bool TransmitFrame(byte[] frame)
+        {
+            TrySyncTime();
+
+            if(RAC_internalTxState != Enumeration_AA.EnumerationAAValue0)
+            {
+                this.Log(LogLevel.Error, "TransmitFrame(): state not IDLE");
+                return false;
+            }
+
+            RAC_TxEnable = false;
+
+            if(frame.Length == 0)
+            {
+                return false;
+            }
+
+            var timerDelayUs = MODEM_GetFrameOverTheAirTimeUs(frame, true, true) + MODEM_GetTxChainDelayUs() - MODEM_GetTxChainDoneDelayUs();
+
+            this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Sending frame at {0} on channel {1} ({2}) ({3}): {4}",
+                     GetTime(), LogicalChannel, MODEM_GetPhySignature(), SYNTH_GetRfFrequencyString(), BitConverter.ToString(frame));
+
+            InterferenceQueue.Add(this, MODEM_GetPhySignature(), Channel, 0 , frame);
+
+            FRC_SnifferTransmitFrame(frame);
+            FrameSent?.Invoke(this, frame);
+
+            field_223.Value = true;
+            field_205.Value = true;
+            field_227.Value |= !field_212.Value;
+            field_208.Value = field_227.Value;
+
+            UpdateInterrupts();
+
+            RAC_internalTxState = Enumeration_AA.EnumerationAAValue1;
+            txTimer.Frequency = PROTIMER_GetPreCntOverflowFrequency();
+            txTimer.Limit = PROTIMER_UsToPreCntOverflowTicks(timerDelayUs);
+            txTimer.Enabled = true;
+
+            return true;
+        }
+
         private void TryAcquireOnAirFrames()
         {
             CheckOngoingRx();
@@ -7657,6 +7814,27 @@ namespace Antmicro.Renode.Peripherals.Wireless
             this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "TryReceiveFrame() at {0} on channel {1} ({2}) ({3}): TX started at {4} (diff: {5})",
                      GetTime(), LogicalChannel, MODEM_GetPhySignature(), SYNTH_GetRfFrequencyString(), txStartTime, txRxSimulatorDelayUs);
 
+            if(MODEM_hopMuteActive)
+            {
+                this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Dropping (channel mute window)");
+                return;
+            }
+
+            if(RAC_demodDisabled)
+            {
+                this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Dropping (demodulator disabled)");
+                return;
+            }
+
+            foreach(var packet in InterferenceQueue.GetLivePackets(currentTime))
+            {
+                if(packet.Sender == sender && packet.Channel != Channel)
+                {
+                    this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Dropping (receiver is no longer on the frame channel)");
+                    return;
+                }
+            }
+
             if(!InterferenceQueue.TryGetTxSignature(sender, out var senderSignature))
             {
                 throw new RecoverableException(
@@ -7681,7 +7859,19 @@ namespace Antmicro.Renode.Peripherals.Wireless
             {
                 double elapsedAfterChainUs = Math.Max(0, txRxSimulatorDelayUs - txChainDelayUs);
                 double remainingPreambleUs = Math.Max(0, preambleUs - elapsedAfterChainUs);
-                double minHeardPreambleUs = preambleUs * MODEM_MinimumHeardPreambleFraction;
+                double minHeardPreambleUs;
+                if(MODEM_joiningAfterDemodEnable)
+                {
+                    minHeardPreambleUs = Math.Min(preambleUs, MODEM_DemodEnableMinimumPreambleUs);
+                }
+                else if(MODEM_IsHoppingActive() && field_210.Value == Enumeration_O.EnumerationOValue2)
+                {
+                    minHeardPreambleUs = Math.Min(preambleUs, MODEM_DsaDetectionUs);
+                }
+                else
+                {
+                    minHeardPreambleUs = preambleUs * MODEM_MinimumHeardPreambleFraction;
+                }
                 if(remainingPreambleUs < minHeardPreambleUs)
                 {
                     this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info,
@@ -7694,6 +7884,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
             RAC_internalRxState = Enumeration_Z.EnumerationZValue1;
             field_161.Value = MODEM_DemodulatorState.FrameSearch;
+            MODEM_SuspendHopping();
 
             currentFrame = frame;
             currentFrameSender = sender;
@@ -7720,7 +7911,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 currentFrameElapsedAirtimeUs = txRxSimulatorDelayUs - delayUs;
                 RAC_RxTimerLimitReached();
             }
-            FrcSnifferReceiveFrame(frame);
+            FRC_SnifferReceiveFrame(frame);
         }
 
         private void CheckOngoingRx()
@@ -7790,7 +7981,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
             }
             else
             {
-                field_1.Value = (AGC_RssiIntegerPartAdjusted < (sbyte)field_11.Value)
+                field_1.Value = (AGC_RssiIntegerPartAdjusted < AGC_CcaThresholdDbm)
                                 && (RAC_internalRxState == Enumeration_Z.EnumerationZValue0);
             }
 
@@ -8356,7 +8547,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
             double ratio = numerator / Math.Pow(2 , 16);
             double interpFactor = (field_160.Value) ? 2.0 : 4.0;
             double txBaudrate = (double)HfxoFrequency / interpFactor/ 8.0 * ratio;
-            double chipsPerSymbol = field_163.Value + 1;
+            double chipsPerSymbol = (field_210.Value == Enumeration_O.EnumerationOValue2) ? field_163.Value + 1 : 1.0;
             double symbolsPerBit = 1.0;
             uint dsssShiftedSymbols = 0;
 
@@ -8549,6 +8740,269 @@ namespace Antmicro.Renode.Peripherals.Wireless
             return ((double)MODEM_GetRxChainDelayNanoS()) / 1000;
         }
 
+        private bool MODEM_ShadowValue(IValueRegisterField field, ulong oldValue, ulong newValue, ref ulong shadow, ref bool valid)
+        {
+            if(MODEM_applyingHop || field_441 == null || !field_441.Value)
+            {
+                return false;
+            }
+            shadow = newValue;
+            valid = true;
+            MODEM_applyingHop = true;
+            field.Value = oldValue;
+            MODEM_applyingHop = false;
+            return true;
+        }
+
+        private void MODEM_DropHopShadows()
+        {
+            SYNTH_shadowFrequencyValid = false;
+            SYNTH_shadowHoppingCapacitanceValid = false;
+            MODEM_shadowDigmixFrequencyValid = false;
+            MODEM_shadowSrcRatio2Valid = false;
+        }
+
+        private void MODEM_ApplyHopShadow()
+        {
+            var frequencyChanged = false;
+            MODEM_applyingHop = true;
+            if(SYNTH_shadowFrequencyValid)
+            {
+                field_380.Value = SYNTH_shadowFrequency;
+                SYNTH_shadowFrequencyValid = false;
+                frequencyChanged = true;
+            }
+            if(SYNTH_shadowHoppingCapacitanceValid)
+            {
+                field_491.Value = SYNTH_shadowHoppingCapacitance;
+                SYNTH_shadowHoppingCapacitanceValid = false;
+            }
+            if(MODEM_shadowDigmixFrequencyValid)
+            {
+                field_439.Value = MODEM_shadowDigmixFrequency;
+                MODEM_shadowDigmixFrequencyValid = false;
+            }
+            if(MODEM_shadowSrcRatio2Valid)
+            {
+                field_457.Value = MODEM_shadowSrcRatio2;
+                MODEM_shadowSrcRatio2Valid = false;
+            }
+            MODEM_applyingHop = false;
+            if(frequencyChanged && !MODEM_hopMuteActive)
+            {
+                TryAcquireOnAirFrames();
+            }
+        }
+
+        private void MODEM_HoppingStart()
+        {
+            if(field_441 == null || !field_441.Value)
+            {
+                if(field_454 != null && field_454.Value)
+                {
+                    MODEM_noiseWindowActive = true;
+                    MODEM_RestartNoiseWindow();
+                }
+                return;
+            }
+            MODEM_hopSuspended = false;
+            if(field_455.Value == 1)
+            {
+            }
+            MODEM_Hop();
+        }
+
+        private void MODEM_Hop()
+        {
+            MODEM_hopMuteActive = true;
+            MODEM_ApplyHopShadow();
+            MODEM_RaiseHopping();
+            if(field_438.Value != 0)
+            {
+                MODEM_StartPhase(field_438.Value, Enumeration_AH.EnumerationAHValue1);
+                return;
+            }
+            MODEM_EndMute();
+            TryAcquireOnAirFrames();
+        }
+
+        private void MODEM_EndMute()
+        {
+            MODEM_hopMuteActive = false;
+            var cycles = MODEM_IsNoiseDetectorSource() ? MODEM_NoiseDetectionCycles() : MODEM_DetectionWindowCycles();
+            MODEM_StartPhase(cycles, Enumeration_AH.EnumerationAHValue2);
+        }
+
+        private ulong MODEM_NoiseDetectionCycles()
+        {
+            return (ulong)MODEM_NoiseDetectionTimeUs() * HfxoFrequency / MicrosecondFrequency;
+        }
+
+        private int MODEM_NoiseDetectionTimeUs()
+        {
+            return field_210.Value == Enumeration_O.EnumerationOValue2
+                ? random.Next(MODEM_NoiseDetectorMinimumUs802154, MODEM_NoiseDetectorMaximumUs802154 + 1)
+                : MODEM_NoiseDetectorTypicalUs;
+        }
+
+        private void MODEM_HopTimerLimitReached()
+        {
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                if(MODEM_hopSuspended || field_441 == null || !field_441.Value)
+                {
+                    return;
+                }
+                if(MODEM_hopPhase == Enumeration_AH.EnumerationAHValue1)
+                {
+                    MODEM_EndMute();
+                    if(!MODEM_hopMuteActive)
+                    {
+                        TryAcquireOnAirFrames();
+                    }
+                    return;
+                }
+
+                var noiseSource = MODEM_IsNoiseDetectorSource();
+                if(noiseSource)
+                {
+                    field_444.Value = true;
+                    UpdateInterrupts();
+                }
+                this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info,
+                         "{0}: {1}, hopping to next channel", GetTime(),
+                         noiseSource ? "Noise detector window expired with no frame" : "Detection window expired without DSA");
+                MODEM_Hop();
+            });
+        }
+
+        private void MODEM_RestartNoiseWindow()
+        {
+            if(!MODEM_noiseWindowActive || RAC_demodDisabled)
+            {
+                return;
+            }
+            var frequency = HfxoFrequency;
+            if(frequency == 0)
+            {
+                noiseTimer.Enabled = false;
+                return;
+            }
+            var detectionUs = MODEM_NoiseDetectionTimeUs();
+            var cycles = field_438.Value + (ulong)detectionUs * frequency / MicrosecondFrequency;
+            if(noiseTimer.Frequency != frequency)
+            {
+                noiseTimer.Frequency = frequency;
+            }
+            noiseTimer.Limit = cycles;
+            noiseTimer.Value = 0;
+            noiseTimer.Enabled = true;
+        }
+
+        private void MODEM_StopNoiseWindow()
+        {
+            MODEM_noiseWindowActive = false;
+            noiseTimer.Enabled = false;
+        }
+
+        private void MODEM_NoiseWindowTimerLimitReached()
+        {
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                if(!MODEM_noiseWindowActive || RAC_demodDisabled)
+                {
+                    return;
+                }
+                if(RAC_currentRadioState != Enumeration_AB.EnumerationABValue2 || MODEM_SignalOnAir())
+                {
+                    MODEM_RestartNoiseWindow();
+                    return;
+                }
+                field_444.Value = true;
+                UpdateInterrupts();
+            });
+        }
+
+        private bool MODEM_SignalOnAir()
+        {
+            foreach(var packet in InterferenceQueue.GetLivePackets(GetTime()))
+            {
+                if(packet.Sender != this && packet.Channel == Channel)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool MODEM_IsHoppingActive()
+        {
+            return field_441 != null && field_441.Value && !MODEM_hopSuspended;
+        }
+
+        private void MODEM_SuspendHopping()
+        {
+            if(MODEM_hopPhase == Enumeration_AH.EnumerationAHValue0)
+            {
+                return;
+            }
+            MODEM_hopSuspended = true;
+            MODEM_hopMuteActive = false;
+            MODEM_hopPhase = Enumeration_AH.EnumerationAHValue0;
+            hopTimer.Enabled = false;
+        }
+
+        private void MODEM_StopHopping()
+        {
+            MODEM_hopSuspended = false;
+            MODEM_hopMuteActive = false;
+            MODEM_hopPhase = Enumeration_AH.EnumerationAHValue0;
+            hopTimer.Enabled = false;
+        }
+
+        private void MODEM_RaiseHopping()
+        {
+            field_442.Value = true;
+            UpdateInterrupts();
+        }
+
+        private void MODEM_StartPhase(ulong cycles, Enumeration_AH phase)
+        {
+            if(cycles == 0)
+            {
+                cycles = 1;
+            }
+            MODEM_hopPhase = phase;
+            var frequency = HfxoFrequency;
+            if(frequency != 0 && hopTimer.Frequency != frequency)
+            {
+                hopTimer.Frequency = frequency;
+            }
+            hopTimer.Limit = cycles;
+            hopTimer.Value = 0;
+            hopTimer.Enabled = true;
+
+            if(phase == Enumeration_AH.EnumerationAHValue2)
+            {
+                var detectionUs = frequency == 0 ? 0 : cycles * MicrosecondFrequency / frequency;
+                this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info,
+                         "{0}: Detection window started: {1} HFXO cycles = {2} us (HOPPINGSRC {3}, DSSSDSACHK {4}, TRECSDSACHK {5})",
+                         GetTime(), cycles, detectionUs, field_455.Value, field_440.Value, field_458.Value);
+            }
+        }
+
+        private bool MODEM_IsNoiseDetectorSource()
+        {
+            var source = field_455.Value;
+            return source == 0 || source == 3;
+        }
+
+        private ulong MODEM_DetectionWindowCycles()
+        {
+            var dsssCounts = field_440.Value == 0 ? 1 : field_440.Value;
+            return dsssCounts * HfxoFrequency / HalfMicrosecondFrequency;
+        }
+
         private byte[] CRC_CalculateCRC()
         {
             return Enumerable.Repeat<byte>(0x0, (int)CRC_CrcWidth).ToArray();
@@ -8643,6 +9097,19 @@ namespace Antmicro.Renode.Peripherals.Wireless
             }
         }
 
+        private void SYNTH_FrequencyWritten(ulong oldValue, ulong newValue)
+        {
+            if(MODEM_applyingHop)
+            {
+                return;
+            }
+            if(MODEM_ShadowValue(field_380, oldValue, newValue, ref SYNTH_shadowFrequency, ref SYNTH_shadowFrequencyValid))
+            {
+                return;
+            }
+            TryAcquireOnAirFrames();
+        }
+
         private void AGC_UpdateRssiState()
         {
             if(AGC_rssiStartCommandOngoing)
@@ -8728,6 +9195,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
         private void AGC_UpdateRssi(TimeInterval? sampleTime = null)
         {
+            AGC_rssiSecondLastRead = AGC_rssiLastRead;
+            AGC_rssiLastRead = AGC_RssiIntegerPart;
             AGC_RssiIntegerPart = (sbyte)InterferenceQueue.GetCurrentRssi(this, Channel, sampleTime ?? GetTime());
 
             if(AGC_rssiFirstRead)
@@ -8736,7 +9205,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 field_24.Value = true;
                 field_36.Value = true;
             }
-            if(AGC_RssiIntegerPartAdjusted < (int)field_11.Value)
+            if(AGC_RssiIntegerPartAdjusted < AGC_CcaThresholdDbm)
             {
                 field_2.Value = true;
                 field_26.Value = true;
@@ -8747,15 +9216,31 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 field_28.Value = true;
             }
 
-            if(AGC_RssiIntegerPartAdjusted > (int)field_17.Value)
+            if(AGC_RssiIntegerPartAdjusted > AGC_RssiHighThresholdDbm)
             {
                 field_15.Value = true;
                 field_32.Value = true;
             }
-            else if(AGC_RssiIntegerPartAdjusted < (int)field_20.Value)
+            else if(AGC_RssiIntegerPartAdjusted < AGC_RssiLowThresholdDbm)
             {
                 field_18.Value = true;
                 field_34.Value = true;
+            }
+
+            int compareValue = field_429.Value ? AGC_rssiSecondLastRead : AGC_rssiLastRead;
+            if(compareValue != AGC_RssiInvalid)
+            {
+                int step = AGC_RssiIntegerPart - compareValue;
+                if(step > (int)field_428.Value)
+                {
+                    field_426.Value = true;
+                    field_432.Value = true;
+                }
+                else if(step < -(int)field_425.Value)
+                {
+                    field_423.Value = true;
+                    field_430.Value = true;
+                }
             }
 
             UpdateInterrupts();
@@ -8838,7 +9323,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
             UpdateInterrupts();
         }
 
-        private void FrcSnifferReceiveFrame(byte[] frame)
+        private void FRC_SnifferReceiveFrame(byte[] frame)
         {
             PtiFrameStart?.Invoke(SiLabs_PacketTraceFrameType.Receive);
             int syncWordBytes = Math.Min((int) MODEM_SyncWordBytes, SniffSyncWordSerialLength);
@@ -9368,20 +9853,48 @@ namespace Antmicro.Renode.Peripherals.Wireless
             bufferController.RestoreWriteOffset(FRC_frameDescriptor[FRC_ActiveReceiveFrameDescriptor].BufferIndex);
         }
 
+        private uint FRC_ReverseBitsInByte(byte value)
+        {
+            uint reversed = 0;
+            for(var bit = 0; bit < 8; ++bit)
+            {
+                reversed = (reversed << 1) | (uint)((value >> bit) & 1);
+            }
+            return reversed;
+        }
+
         private bool FRC_TrySetFrameLength(uint frameLength, bool receiving)
         {
             switch(field_65.Value)
             {
             case Enumeration_F.EnumerationFValue1:
-            case Enumeration_F.EnumerationFValue3:
+            case Enumeration_F.EnumerationFValue2:
+                if(field_62.Value == Enumeration_E.EnumerationEValue1)
+                {
+                    frameLength = FRC_ReverseBitsInByte((byte)frameLength);
+                }
                 break;
+            case Enumeration_F.EnumerationFValue3:
+            case Enumeration_F.EnumerationFValue4:
+                if(field_62.Value == Enumeration_E.EnumerationEValue1)
+                {
+                    frameLength = ((uint)FRC_ReverseBitsInByte((byte)(frameLength >> 8)) << 8)
+                                  | FRC_ReverseBitsInByte((byte)frameLength);
+                }
+                break;
+            default:
+                this.Log(LogLevel.Error, "Invalid DFL mode.");
+                return false;
+            }
+
+            switch(field_65.Value)
+            {
             case Enumeration_F.EnumerationFValue2:
             case Enumeration_F.EnumerationFValue4:
                 frameLength = (frameLength >> 8) | ((frameLength & 0xFF) << 8);
                 break;
             default:
-                this.Log(LogLevel.Error, "Invalid DFL mode.");
-                return false;
+                break;
             }
             frameLength >>= (byte)field_63.Value;
             frameLength &= (1u << (byte)field_64.Value) - 1;
@@ -9474,6 +9987,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
             {
                 field_167.Value = 3;
             }
+
+            field_446.Value |= foundSyncWord0;
+            field_448.Value |= foundSyncWord1;
+            field_450.Value |= foundSyncWord2;
+            field_452.Value |= foundSyncWord3;
             UpdateInterrupts();
 
             return true;
@@ -9539,6 +10057,29 @@ namespace Antmicro.Renode.Peripherals.Wireless
             }
         }
 
+        private void RAC_SetDemodEnabled(bool enable)
+        {
+            if(RAC_demodDisabled == !enable)
+            {
+                return;
+            }
+            RAC_demodDisabled = !enable;
+            if(!enable)
+            {
+                noiseTimer.Enabled = false;
+                return;
+            }
+            MODEM_joiningAfterDemodEnable = true;
+            try
+            {
+                TryAcquireOnAirFrames();
+            }
+            finally
+            {
+                MODEM_joiningAfterDemodEnable = false;
+            }
+        }
+
         private void RAC_UpdateRadioStateMachine(Enumeration_AC signal = Enumeration_AC.EnumerationACValue0)
         {
             machine.ClockSource.ExecuteInLock(delegate
@@ -9571,6 +10112,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
                 else if(signal == Enumeration_AC.EnumerationACValue3 )
                 {
+                    if(!field_306.Value)
+                    {
+                        RAC_txEnable = true;
+                        RAC_txEnableFromForceTx = true;
+                    }
+
                     if(RAC_currentRadioState == Enumeration_AB.EnumerationABValue6)
                     {
                         RAC_ClearOngoingTx();
@@ -9578,6 +10125,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     }
                     else
                     {
+                        RAC_ClearOngoingRx();
                         RAC_ChangeRadioState(Enumeration_AB.EnumerationABValue5);
                     }
                 }
@@ -9691,11 +10239,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
                         if(!field_332.Value
                             && (!field_331.Value || !field_330.Value))
                         {
-                            if(signal == Enumeration_AC.EnumerationACValue8)
+                            if(signal == Enumeration_AC.EnumerationACValue8 || RAC_RxSearchFrameDetected())
                             {
                                 RAC_ChangeRadioState(Enumeration_AB.EnumerationABValue3);
                             }
-                            else if(signal == Enumeration_AC.EnumerationACValue5)
+                            else if(signal == Enumeration_AC.EnumerationACValue5 || RAC_TxEnable)
                             {
                                 RAC_ChangeRadioState(Enumeration_AB.EnumerationABValue4);
                             }
@@ -9790,7 +10338,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "RSM Update at {0}, signal:{1} channel={2} ({3}), transition: {4}->{5} (TX={6} RX={7}) Lbt={8}",
                              GetTime(), signal, LogicalChannel, MODEM_GetPhySignature(), previousState, RAC_currentRadioState, RAC_internalTxState, RAC_internalRxState, PROTIMER_listenBeforeTalkState);
 
+                    field_312.Value = true;
                     field_320.Value = true;
+                    field_463.Value = true;
 
                     uint currentStateBitmask = (1U << (int)RAC_currentRadioState);
 
@@ -9812,48 +10362,95 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     {
                     case Enumeration_AB.EnumerationABValue0:
                         field_324.Value = true;
-                        field_322.Value = true;
+                        field_465.Value = true;
+                        if(field_323.Value)
+                        {
+                            field_322.Value = true;
+                        }
                         break;
                     case Enumeration_AB.EnumerationABValue1:
                         field_336.Value = true;
-                        field_334.Value = true;
+                        field_471.Value = true;
+                        if(field_335.Value)
+                        {
+                            field_334.Value = true;
+                        }
                         break;
                     case Enumeration_AB.EnumerationABValue2:
                         field_76.Value = 0;
                         field_332.Value = true;
-                        field_330.Value = true;
+                        field_469.Value = true;
+                        if(field_331.Value)
+                        {
+                            field_330.Value = true;
+                        }
                         field_161.Value = MODEM_DemodulatorState.PreambleSearch;
                         FRC_UpdateRawMode();
                         TryAcquireOnAirFrames();
                         break;
                     case Enumeration_AB.EnumerationABValue3:
                         field_328.Value = true;
-                        field_326.Value = true;
+                        field_467.Value = true;
+                        if(field_327.Value)
+                        {
+                            field_326.Value = true;
+                        }
                         field_161.Value = MODEM_DemodulatorState.RxFrame;
                         break;
                     case Enumeration_AB.EnumerationABValue4:
                         field_340.Value = true;
-                        field_338.Value = true;
+                        field_473.Value = true;
+                        if(field_339.Value)
+                        {
+                            field_338.Value = true;
+                        }
+                        MODEM_StopHopping();
+                        MODEM_StopNoiseWindow();
                         field_314.Value = Enumeration_AB.EnumerationABValue4;
                         break;
                     case Enumeration_AB.EnumerationABValue5:
                         field_352.Value = true;
-                        field_350.Value = true;
+                        field_479.Value = true;
+                        if(field_351.Value)
+                        {
+                            field_350.Value = true;
+                        }
                         break;
                     case Enumeration_AB.EnumerationABValue6:
                         field_348.Value = true;
-                        field_346.Value = true;
+                        field_477.Value = true;
+                        if(field_347.Value)
+                        {
+                            field_346.Value = true;
+                        }
                         var frame = FRC_AssembleFrame();
-                        TransmitFrame(frame);
+                        if(frame.Length == 0)
+                        {
+                            RAC_AbortTransmit();
+                        }
+                        else
+                        {
+                            TransmitFrame(frame);
+                        }
                         break;
                     case Enumeration_AB.EnumerationABValue7:
                         field_356.Value = true;
-                        field_354.Value = true;
+                        field_481.Value = true;
+                        if(field_355.Value)
+                        {
+                            field_354.Value = true;
+                        }
                         field_371.Value = Enumeration_AB.EnumerationABValue7;
                         break;
                     case Enumeration_AB.EnumerationABValue8:
                         field_342.Value = true;
-                        field_344.Value = true;
+                        field_475.Value = true;
+                        if(field_345.Value)
+                        {
+                            field_344.Value = true;
+                        }
+                        MODEM_StopHopping();
+                        MODEM_StopNoiseWindow();
                         break;
                     default:
                         this.Log(LogLevel.Error, "Invalid Radio State ({0}).", RAC_currentRadioState);
@@ -9886,12 +10483,18 @@ namespace Antmicro.Renode.Peripherals.Wireless
             machine.ClockSource.ExecuteInLock(delegate
             {
                 txTimer.Enabled = false;
+                RAC_txAbortPending = false;
                 if(RAC_internalTxState != Enumeration_AA.EnumerationAAValue0)
                 {
                     InterferenceQueue.Remove(this, transmissionCompleted);
                 }
                 RAC_internalTxState = Enumeration_AA.EnumerationAAValue0;
             });
+        }
+
+        private bool RAC_RxSearchFrameDetected()
+        {
+            return RAC_internalRxState == Enumeration_Z.EnumerationZValue2;
         }
 
         private void RAC_ClearOngoingRx()
@@ -9921,6 +10524,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 RAC_previous2RadioState = RAC_previous1RadioState;
                 RAC_previous1RadioState = RAC_currentRadioState;
                 RAC_currentRadioState = newState;
+                RAC_demodDisabled = false;
 
                 if(RAC_currentRadioState == Enumeration_AB.EnumerationABValue6)
                 {
@@ -9957,7 +10561,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
         private void RAC_PowerDownSequencer()
         {
-            if(sequencer == null || sequencer.IsHalted || RAC_sequencerPoweredDown)
+            if(sequencer.IsHalted || RAC_sequencerPoweredDown)
             {
                 return;
             }
@@ -9979,6 +10583,17 @@ namespace Antmicro.Renode.Peripherals.Wireless
             RAC_sequencerInWfi = false;
             RAC_UpdateEm1pRequest();
             RAC_UpdateQChannel();
+        }
+
+        private void RAC_ResetFswCpu()
+        {
+            machine.LocalTimeSource.ExecuteInNearestSyncedState(_ =>
+            {
+                RAC_fswResumeOnClockEnable = false;
+                fswCpu.IsHalted = true;
+                fswCpu.Reset();
+                fswCpu.Resume();
+            });
         }
 
         private void RAC_PowerUpSequencer()
@@ -10145,9 +10760,31 @@ namespace Antmicro.Renode.Peripherals.Wireless
             return false;
         }
 
+        private void RAC_AbortTransmit()
+        {
+            if(!field_144.Value)
+            {
+                field_418.Value = true;
+                field_416.Value = true;
+            }
+            FRC_frameOk = false;
+            RAC_txAbortPending = true;
+            txTimer.Frequency = PROTIMER_GetPreCntOverflowFrequency();
+            var abortDelayUs = MODEM_GetTxChainDelayUs() + MODEM_GetPreambleOverTheAirTimeUs() + MODEM_GetSyncWordOverTheAirTimeUs();
+            txTimer.Limit = Math.Max(1UL, PROTIMER_UsToPreCntOverflowTicks(abortDelayUs));
+            txTimer.Enabled = true;
+        }
+
         private void RAC_TxTimerLimitReached()
         {
             txTimer.Enabled = false;
+
+            if(RAC_txAbortPending)
+            {
+                RAC_txAbortPending = false;
+                RAC_UpdateRadioStateMachine(Enumeration_AC.EnumerationACValue7);
+                return;
+            }
 
             RAC_ClearOngoingTx(transmissionCompleted: true);
 
@@ -10176,48 +10813,6 @@ namespace Antmicro.Renode.Peripherals.Wireless
             RAC_UpdateRadioStateMachine(Enumeration_AC.EnumerationACValue7);
         }
 
-        private bool TransmitFrame(byte[] frame)
-        {
-            TrySyncTime();
-
-            if(RAC_internalTxState != Enumeration_AA.EnumerationAAValue0)
-            {
-                this.Log(LogLevel.Error, "TransmitFrame(): state not IDLE");
-                return false;
-            }
-
-            RAC_TxEnable = false;
-
-            if(frame.Length == 0)
-            {
-                return false;
-            }
-
-            var timerDelayUs = MODEM_GetFrameOverTheAirTimeUs(frame, true, true) + MODEM_GetTxChainDelayUs() - MODEM_GetTxChainDoneDelayUs();
-
-            this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Sending frame at {0} on channel {1} ({2}) ({3}): {4}",
-                     GetTime(), LogicalChannel, MODEM_GetPhySignature(), SYNTH_GetRfFrequencyString(), BitConverter.ToString(frame));
-
-            InterferenceQueue.Add(this, MODEM_GetPhySignature(), Channel, 0 , frame);
-
-            FRC_SnifferTransmitFrame(frame);
-            FrameSent?.Invoke(this, frame);
-
-            field_223.Value = true;
-            field_205.Value = true;
-            field_227.Value |= !field_212.Value;
-            field_208.Value = field_227.Value;
-
-            UpdateInterrupts();
-
-            RAC_internalTxState = Enumeration_AA.EnumerationAAValue1;
-            txTimer.Frequency = PROTIMER_GetPreCntOverflowFrequency();
-            txTimer.Limit = PROTIMER_UsToPreCntOverflowTicks(timerDelayUs);
-            txTimer.Enabled = true;
-
-            return true;
-        }
-
         private ulong HfxoFrequency
         {
             get
@@ -10239,7 +10834,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
         private uint RAC_TxEnableMask
         {
-            get => 0;
+            get => (RAC_txEnable && RAC_txEnableFromForceTx) ? 0x8U : 0U;
             set
             {
             }
@@ -10261,6 +10856,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 value &= !field_306.Value;
                 var risingEdge = value && !RAC_txEnable;
                 RAC_txEnable = value;
+                if(!value)
+                {
+                    RAC_txEnableFromForceTx = false;
+                }
 
                 if(risingEdge)
                 {
@@ -10521,6 +11120,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
         private sbyte AGC_RssiIntegerPartAdjusted => (sbyte)(AGC_RssiIntegerPart + AGC_RssiWrapCompensationOffsetDbm);
 
+        private sbyte AGC_CcaThresholdDbm => unchecked((sbyte)field_11.Value);
+
+        private sbyte AGC_RssiHighThresholdDbm => unchecked((sbyte)field_17.Value);
+
+        private sbyte AGC_RssiLowThresholdDbm => unchecked((sbyte)field_20.Value);
+
         private byte AGC_FrameRssiFractionalPart
         {
             get
@@ -10580,7 +11185,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private bool RAC_Em1pHardwareRequest => (RAC_sequencerReleased && !RAC_sequencerInWfi)
                                                 || RAC_currentRadioState != Enumeration_AB.EnumerationABValue0;
 
-        private bool RAC_sequencerReleased => sequencer != null && !sequencer.IsHalted && !RAC_sequencerPoweredDown;
+        private bool RAC_sequencerReleased => !sequencer.IsHalted && !RAC_sequencerPoweredDown;
 
         private bool RAC_Em1pRequest => (field_415.Value && !field_414.Value)
                                         || RAC_Em1pHardwareRequest;
@@ -10662,6 +11267,37 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField field_169;
         private IEnumRegisterField<Enumeration_N> field_174;
         private IValueRegisterField field_177;
+        private IFlagRegisterField field_441;
+        private IValueRegisterField field_438;
+        private IValueRegisterField field_455;
+        private IValueRegisterField field_440;
+        private IValueRegisterField field_458;
+        private IValueRegisterField field_439;
+        private IValueRegisterField field_457;
+        private IFlagRegisterField field_456;
+        private IFlagRegisterField field_442;
+        private IFlagRegisterField field_443;
+        private IFlagRegisterField field_446;
+        private IFlagRegisterField field_447;
+        private IFlagRegisterField field_448;
+        private IFlagRegisterField field_449;
+        private IFlagRegisterField field_450;
+        private IFlagRegisterField field_451;
+        private IFlagRegisterField field_452;
+        private IFlagRegisterField field_453;
+        private IFlagRegisterField field_444;
+        private IFlagRegisterField field_445;
+        private IFlagRegisterField field_454;
+        private bool MODEM_noiseWindowActive;        
+        private bool MODEM_joiningAfterDemodEnable;
+        private bool MODEM_applyingHop;
+        private bool MODEM_hopMuteActive;
+        private bool MODEM_hopSuspended;
+        private Enumeration_AH MODEM_hopPhase;
+        private ulong MODEM_shadowDigmixFrequency;
+        private bool MODEM_shadowDigmixFrequencyValid;
+        private ulong MODEM_shadowSrcRatio2;
+        private bool MODEM_shadowSrcRatio2Valid;
 
         private IFlagRegisterField field_281;
         private IValueRegisterField field_240;
@@ -10763,6 +11399,23 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IValueRegisterField field_20;
         private IValueRegisterField field_17;
         private IFlagRegisterField field_18;
+        private IValueRegisterField field_425;
+        private IValueRegisterField field_428;
+        private IFlagRegisterField field_429;
+        private IFlagRegisterField field_431;
+        private IFlagRegisterField field_433;
+        private IFlagRegisterField field_430;
+        private IFlagRegisterField field_432;
+        private IFlagRegisterField field_424;
+        private IFlagRegisterField field_427;
+        private IFlagRegisterField field_423;
+        private IFlagRegisterField field_426;
+        private IFlagRegisterField field_437;
+        private IFlagRegisterField field_436;
+        private IFlagRegisterField field_435;
+        private IFlagRegisterField field_434;
+        private IFlagRegisterField field_422;
+        private IFlagRegisterField field_421;
         private IFlagRegisterField field_9;
         private IFlagRegisterField field_34;
         private IFlagRegisterField field_37;
@@ -10782,7 +11435,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IValueRegisterField field_11;
         private IFlagRegisterField field_1;
         private sbyte AGC_frameRssiIntegerPart;
-        private sbyte AGC_rssiIntegerPart;
+        private sbyte AGC_rssiIntegerPart = AGC_RssiInvalid;
+        private sbyte AGC_rssiLastRead = AGC_RssiInvalid;
+        private sbyte AGC_rssiSecondLastRead = AGC_RssiInvalid;
         private bool AGC_rssiStartCommandFromProtimer = false;
         private bool AGC_rssiStartCommandOngoing = false;
         private bool AGC_rssiFirstRead = true;
@@ -10917,6 +11572,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private Enumeration_AB RAC_previous1RadioState = Enumeration_AB.EnumerationABValue0;
         private Enumeration_AB RAC_previous2RadioState = Enumeration_AB.EnumerationABValue0;
         private Enumeration_AB RAC_previous3RadioState = Enumeration_AB.EnumerationABValue0;
+        private bool RAC_txEnable;
+        private bool RAC_txEnableFromForceTx;
+        private bool RAC_paOutputLevelRamping = false;
+        private bool RAC_sequencerInWfi;
+        private bool RAC_sequencerPoweredDown;
+        private bool RAC_sequencerResetPending;
+        private bool RAC_txAbortPending;
+        private bool RAC_dcCalDone = false;
+        private bool RAC_fswResumeOnClockEnable;
+        private bool RAC_demodDisabled;        
         private IFlagRegisterField field_351;
         private IFlagRegisterField field_339;
         private IFlagRegisterField field_327;
@@ -10938,20 +11603,15 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField field_355;
         private IFlagRegisterField field_345;
         private IFlagRegisterField field_372;
-        private bool RAC_txEnable;
         private IFlagRegisterField field_353;
         private IFlagRegisterField field_341;
         private IFlagRegisterField field_350;
         private IFlagRegisterField field_333;
         private IFlagRegisterField field_312;
         private IValueRegisterField field_309;
-        private bool RAC_paOutputLevelRamping = false;
         private IFlagRegisterField field_311;
         private IValueRegisterField field_364;
         private IFlagRegisterField field_329;
-        private bool RAC_sequencerInWfi;
-        private bool RAC_sequencerPoweredDown;
-        private bool RAC_sequencerResetPending;
         private IFlagRegisterField field_415;
         private IFlagRegisterField field_414;
         private IFlagRegisterField field_413;
@@ -10967,12 +11627,17 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IValueRegisterField field_365;
         private IEnumRegisterField<Enumeration_AB> field_371;
         private IValueRegisterField field_310;
-        private bool RAC_dcCalDone = false;
         private IFlagRegisterField field_367;
         private IFlagRegisterField field_325;
         private IFlagRegisterField field_319;
         private IFlagRegisterField field_317;
         private IFlagRegisterField field_313;
+        private IFlagRegisterField field_487;
+        private IFlagRegisterField field_488;
+        private IFlagRegisterField field_489;
+        private IFlagRegisterField field_490;
+        private IFlagRegisterField field_485;
+        private IFlagRegisterField field_486;
         private IFlagRegisterField field_359;
         private IFlagRegisterField field_321;
         private IFlagRegisterField field_342;
@@ -10992,6 +11657,38 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField field_370;
         private IEnumRegisterField<Enumeration_AD> field_368;
         private IEnumRegisterField<Enumeration_AD> field_369;
+        private IFlagRegisterField field_463;
+        private IFlagRegisterField field_464;
+        private IFlagRegisterField field_483;
+        private IFlagRegisterField field_484;
+        private IFlagRegisterField field_459;
+        private IFlagRegisterField field_460;
+        private IFlagRegisterField field_461;
+        private IFlagRegisterField field_462;
+        private IFlagRegisterField field_465;
+        private IFlagRegisterField field_466;
+        private IFlagRegisterField field_471;
+        private IFlagRegisterField field_472;
+        private IFlagRegisterField field_469;
+        private IFlagRegisterField field_470;
+        private IFlagRegisterField field_467;
+        private IFlagRegisterField field_468;
+        private IFlagRegisterField field_473;
+        private IFlagRegisterField field_474;
+        private IFlagRegisterField field_479;
+        private IFlagRegisterField field_480;
+        private IFlagRegisterField field_477;
+        private IFlagRegisterField field_478;
+        private IFlagRegisterField field_481;
+        private IFlagRegisterField field_482;
+        private IFlagRegisterField field_475;
+        private IFlagRegisterField field_476;
+
+        private IValueRegisterField field_491;
+        private ulong SYNTH_shadowFrequency;
+        private bool SYNTH_shadowFrequencyValid;
+        private ulong SYNTH_shadowHoppingCapacitance;
+        private bool SYNTH_shadowHoppingCapacitanceValid;
 
         private byte[] currentFrame;
         private IRadio currentFrameSender;
@@ -11032,6 +11729,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private readonly IFlagRegisterField[] field_409 = new IFlagRegisterField[FRC_NumberOfWordCounterCompareChannels];
         private readonly Machine machine;
         private readonly CV32E40P sequencer;
+        private readonly CV32E40P fswCpu;
         private readonly ISiLabs_RvConfig sequencerConfig;
         private readonly PseudorandomNumberGenerator random;
         private readonly SiLabs_BUFC_5 bufferController;
@@ -11041,6 +11739,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private readonly LimitTimer synthTimer;
         private readonly LimitTimer txTimer;
         private readonly LimitTimer rxTimer;
+        private readonly LimitTimer hopTimer;
+        private readonly LimitTimer noiseTimer;
         private readonly DoubleWordRegisterCollection automaticGainControlRegistersCollection;
         private readonly DoubleWordRegisterCollection cyclicRedundancyCheckRegistersCollection;
         private readonly DoubleWordRegisterCollection frameControllerRegistersCollection;
@@ -11076,6 +11776,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private const uint PROTIMER_NumberOfCaptureCompareChannelPrsEvents = 5;
         private const double MODEM_BleCodedPhyPreambleOverTheAirTimeUs = 80.0;
         private const double MODEM_MinimumHeardPreambleFraction = 0.5;
+        private const double MODEM_DemodEnableMinimumPreambleUs = 16.0 + 32.0;
+        private const double MODEM_DsaDetectionUs = 32.0;
+        private const int MODEM_NoiseDetectorMinimumUs802154 = 8;
+        private const int MODEM_NoiseDetectorMaximumUs802154 = 16;
+        private const int MODEM_NoiseDetectorTypicalUs = 5;
         private const uint MODEM_BlePhyRxChainDelayNanoS = 50000;
         private const uint MODEM_BlePhyRxDoneDelayNanoS = 11000;
         private const uint MODEM_BlePhyTxChainDelayNanoS = 3500;
@@ -11646,6 +12351,13 @@ namespace Antmicro.Renode.Peripherals.Wireless
             EnumerationOValue1    = 1,
             EnumerationOValue2    = 2,
             EnumerationOValue3    = 3,
+        }
+
+        private enum Enumeration_AH
+        {
+            EnumerationAHValue0,
+            EnumerationAHValue1,
+            EnumerationAHValue2,
         }
 
         private enum Enumeration_A

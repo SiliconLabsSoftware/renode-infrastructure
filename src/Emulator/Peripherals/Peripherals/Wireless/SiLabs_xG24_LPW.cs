@@ -27,7 +27,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
 {
     public class SiLabs_xG24_LPW : IBusPeripheral, IRadio, ISiLabs_PacketTraceSniffer
     {
-        public SiLabs_xG24_LPW(Machine machine, MappedMemory ram, CortexM sequencer, SiLabs_BUFC_4 bufferController, SiLabs_SYSRTC_1 sysrtc = null, bool pa0DbmSupport = false, bool pa10DbmSupport = false, bool pa20DbmSupport = false)
+        public SiLabs_xG24_LPW(Machine machine, MappedMemory ram, CortexM sequencer, SiLabs_BUFC_4 bufferController, SiLabs_SYSRTC_1 sysrtc, bool pa0DbmSupport = false, bool pa10DbmSupport = false, bool pa20DbmSupport = false)
         {
             random = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
             this.machine = machine;
@@ -67,6 +67,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
             rxWarmSettleTimer = new LimitTimer(machine.ClockSource, MicrosecondFrequency, this, "rxwarmsettle", initialTimerLimit, direction: Direction.Ascending,
                                                enabled: false, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
             rxWarmSettleTimer.LimitReached += RAC_RxWarmSettleTimerLimitReached;
+
+            antDivTimer = new LimitTimer(machine.ClockSource, MicrosecondFrequency, this, "antdivtimer", initialTimerLimit, direction: Direction.Ascending,
+                                         enabled: false, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
+            antDivTimer.LimitReached += MODEM_AntDivTimerLimitReached;
 
             FrameControllerPrioritizedIRQ = new GPIO();
             FrameControllerIRQ = new GPIO();
@@ -122,11 +126,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 PROTIMER_captureCompareChannel[i] = new PROTIMER_CaptureCompareChannel(this, (uint)i);
             }
 
-            if(sysrtc != null)
-            {
-                sysrtc.CompareMatchGroup1Channel0 += () => PROTIMER_RtcCapture(0);
-                sysrtc.CompareMatchGroup1Channel1 += () => PROTIMER_RtcCapture(1);
-            }
+            sysrtc.CompareMatchGroup1Channel0 += () => PROTIMER_RtcCapture(0);
+            sysrtc.CompareMatchGroup1Channel1 += () => PROTIMER_RtcCapture(1);
 
             // FRC stuff
             FRC_frameDescriptor = new FRC_FrameDescriptor[FRC_NumberOfFrameDescriptors];
@@ -658,6 +659,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
             RAC_previous3RadioState = RAC_RadioState.Off;
             RAC_paOutputLevelRamping = false;
             RAC_seqTimerLimit = 0xFFFF;
+            RAC_sequencerInWfi = false;
+            RAC_sequencerResetPending = false;
+            RAC_txAbortPending = false;
 
             // Reset PROTIMER variables
             PROTIMER_preCounterSourcedBitmask = 0;
@@ -672,11 +676,17 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
             // Reset MODEM variables
             MODEM_txRampingDoneInterrupt = true;
+            MODEM_antennaSelected = 0;
+            MODEM_antDivArmed = false;
+            MODEM_antDivFirstWindow = false;
 
             // Reset AGC variables
             AGC_rssiFirstRead = true;
             AGC_rssiStartCommandOngoing = false;
             AGC_rssiStartCommandFromProtimer = false;
+
+            // Reset SYNTH variables
+            SYNTH_startValid = false;
 
             // Disable all timers
             seqTimer.Enabled = false;
@@ -686,13 +696,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
             rxTimer.Enabled = false;
             txTimer.Enabled = false;
             rxWarmSettleTimer.Enabled = false;
-            SYNTH_startValid = false;
+            antDivTimer.Enabled = false;
 
             // Reset the sequencer and put it back in halted state.
             sequencer.CpuWaitSignal.Set(true);
             sequencer.Reset();
-            RAC_sequencerInWfi = false;
-            RAC_sequencerResetPending = false;
 
             // TODO: clean up interference queue?
 
@@ -757,15 +765,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
                 // RAC_RSM interrupts
                 var irq = ((RAC_radioStateChangeInterrupt.Value && RAC_radioStateChangeInterruptEnable.Value)
-                           || (RAC_stimerCompareEventInterrupt.Value && RAC_stimerCompareEventInterruptEnable.Value));
+                           || (RAC_stimerCompareEventInterrupt.Value && RAC_stimerCompareEventInterruptEnable.Value)
+                           || (RAC_sequencerLockupInterrupt.Value && RAC_sequencerLockupInterruptEnable.Value)
+                           || (RAC_sequencerResetRequestInterrupt.Value && RAC_sequencerResetRequestInterruptEnable.Value));
                 if(irq)
                 {
-                    this.Log(LogLevel.Debug, "{0}: IRQ RAC_RSM set (IF=0x{1:X}, IEN=0x{2:X})",
-                             this.GetTime(),
-                             (uint)(RAC_radioStateChangeInterrupt.Value
-                                    | RAC_stimerCompareEventInterrupt.Value ? 0x2 : 0),
-                             (uint)(RAC_radioStateChangeInterruptEnable.Value
-                                    | RAC_stimerCompareEventInterruptEnable.Value ? 0x2 : 0));
+                    var IF = 0U;
+                    var IEN = 0U;
+                    radioControllerRegistersCollection.TryRead((long)RadioControllerRegisters.InterruptFlags, out IF);
+                    radioControllerRegistersCollection.TryRead((long)RadioControllerRegisters.InterruptEnable, out IEN);
+                    this.Log(LogLevel.Debug, "{0}: IRQ RAC_RSM set (IF=0x{1:X}, IEN=0x{2:X})", this.GetTime(), (IF & 0xF), (IEN & 0xF));
                 }
                 RadioControllerRadioStateMachineIRQ.Set(irq);
 
@@ -1306,6 +1315,24 @@ namespace Antmicro.Renode.Peripherals.Wireless
             proTimer.Enabled = true;
         }
 
+        public void MODEM_SelectAntenna(int antenna)
+        {
+            if(antenna != 0 && antenna != 1)
+            {
+                this.Log(LogLevel.Error, "MODEM invalid antenna {0}", antenna);
+                return;
+            }
+            if(antenna == MODEM_antennaSelected)
+            {
+                return;
+            }
+
+            this.Log(LogLevel.Noisy, "MODEM antenna {0} selected at {1}", antenna, GetTime());
+            MODEM_antennaSelected = antenna;
+            MODEM_AntennaSelect0Event?.Invoke(MODEM_AntennaSelect0Level);
+            MODEM_AntennaSelect1Event?.Invoke(MODEM_AntennaSelect1Level);
+        }
+
         // Main core IRQs
         public GPIO FrameControllerPrioritizedIRQ { get; }
 
@@ -1442,6 +1469,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
         public event Action PtiFrameComplete;
 
         public Action[] PROTIMER_CaptureComparePrsEvent = new Action[PROTIMER_NumberOfCaptureCompareChannelPrsEvents];
+
+        // Levels of the MODEM antenna select outputs (PRS MODEML ANT0 and ANT1). The two are
+        // complementary: exactly one antenna is selected at a time.
+        public event Action<bool> MODEM_AntennaSelect0Event;
+
+        public event Action<bool> MODEM_AntennaSelect1Event;
+
+        public bool MODEM_AntennaSelect0Level => MODEM_antennaSelected == 0;
+
+        public bool MODEM_AntennaSelect1Level => MODEM_antennaSelected == 1;
 
         public bool LogBasicRadioActivityAsError = false;
 
@@ -1659,26 +1696,26 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(1, 31)
                 },
                 {(long)AutomaticGainControlRegisters.Status0, new DoubleWordRegister(this)
-                    .WithValueField(0, 6, name: "GAININDEX")
-                    .WithFlag(6, name: "RFPKDLOWLAT")
-                    .WithFlag(7, name: "RFPKDHILAT")
-                    .WithFlag(8, name: "IFPKDLOLAT")
-                    .WithFlag(9, name: "IFPKDHILAT")
+                    .WithValueField(0, 6, FieldMode.Read, name: "GAININDEX")
+                    .WithFlag(6, FieldMode.Read, name: "RFPKDLOWLAT")
+                    .WithFlag(7, FieldMode.Read, name: "RFPKDHILAT")
+                    .WithFlag(8, FieldMode.Read, name: "IFPKDLOLAT")
+                    .WithFlag(9, FieldMode.Read, name: "IFPKDHILAT")
                     .WithFlag(10, out AGC_cca, FieldMode.Read, name: "CCA")
-                    .WithFlag(11, name: "GAINOK")
-                    .WithValueField(12, 4, name: "PGAINDEX")
-                    .WithValueField(16, 4, name: "LNAINDEX")
-                    .WithValueField(20, 5, name: "PNIINDEX")
-                    .WithValueField(25, 2, name: "ADCINDEX")
+                    .WithFlag(11, FieldMode.Read, name: "GAINOK")
+                    .WithValueField(12, 4, FieldMode.Read, name: "PGAINDEX")
+                    .WithValueField(16, 4, FieldMode.Read, name: "LNAINDEX")
+                    .WithValueField(20, 5, FieldMode.Read, name: "PNIINDEX")
+                    .WithValueField(25, 2, FieldMode.Read, name: "ADCINDEX")
                     .WithReservedBits(27, 5)
                 },
                 {(long)AutomaticGainControlRegisters.Status1, new DoubleWordRegister(this)
-                    .WithValueField(0, 8, name: "CHPWR")
+                    .WithValueField(0, 8, FieldMode.Read, name: "CHPWR")
                     .WithReservedBits(8, 1)
-                    .WithValueField(9, 4, name: "FASTLOOPSTATE")
-                    .WithValueField(13, 2, name: "CFLOOPSTATE")
-                    .WithEnumField<DoubleWordRegister, AGC_RssiState>(15, 3, out AGC_rssiState, name: "RSSISTATE")
-                    .WithValueField(18, 12, name: "CFLOOPSTATE")
+                    .WithValueField(9, 4, FieldMode.Read, name: "FASTLOOPSTATE")
+                    .WithValueField(13, 2, FieldMode.Read, name: "CFLOOPSTATE")
+                    .WithEnumField<DoubleWordRegister, AGC_RssiState>(15, 3, out AGC_rssiState, FieldMode.Read, name: "RSSISTATE")
+                    .WithValueField(18, 12, FieldMode.Read, name: "CFLOOPSTATE")
                     .WithReservedBits(30, 2)
                 },
                 {(long)AutomaticGainControlRegisters.InterruptFlags, new DoubleWordRegister(this)
@@ -2677,19 +2714,19 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 },
                 {(long)ModulatorAndDemodulatorRegisters.Status, new DoubleWordRegister(this)
                     .WithEnumField<DoubleWordRegister, MODEM_DemodulatorState>(0, 3, out MODEM_demodulatorState, FieldMode.Read, name: "DEMODSTATE")
-                    .WithFlag(3, name: "BCRCFEDSADET")
+                    .WithFlag(3, FieldMode.Read, name: "BCRCFEDSADET")
                     .WithFlag(4, out MODEM_frameDetectedId, FieldMode.Read, name: "FRAMEDETID")
-                    .WithFlag(5, name: "ANTSEL")
-                    .WithFlag(6, name: "TIMSEQINV")
-                    .WithFlag(7, name: "TIMLOSTCAUSE")
-                    .WithFlag(8, name: "DSADETECTED")
-                    .WithFlag(9, name: "DSAFREQESTDONE")
-                    .WithFlag(10, name: "VITERBIDEMODTIMDET")
-                    .WithFlag(11, name: "VITERBIDEMODFRAMEDET")
-                    .WithValueField(12, 3, name: "STAMPSTATE")
-                    .WithFlag(15, name: "TRECSDSAADET")
-                    .WithValueField(16, 8, name: "CORR")
-                    .WithValueField(24, 8, name: "WEAKSYMBOLS")
+                    .WithFlag(5, FieldMode.Read, valueProviderCallback: _ => MODEM_antennaSelected == 1, name: "ANTSEL")
+                    .WithFlag(6, FieldMode.Read, name: "TIMSEQINV")
+                    .WithFlag(7, FieldMode.Read, name: "TIMLOSTCAUSE")
+                    .WithFlag(8, FieldMode.Read, name: "DSADETECTED")
+                    .WithFlag(9, FieldMode.Read, name: "DSAFREQESTDONE")
+                    .WithFlag(10, FieldMode.Read, name: "VITERBIDEMODTIMDET")
+                    .WithFlag(11, FieldMode.Read, name: "VITERBIDEMODFRAMEDET")
+                    .WithValueField(12, 3, FieldMode.Read, name: "STAMPSTATE")
+                    .WithFlag(15, FieldMode.Read, name: "TRECSDSAADET")
+                    .WithValueField(16, 8, FieldMode.Read, name: "CORR")
+                    .WithValueField(24, 8, FieldMode.Read, name: "WEAKSYMBOLS")
                 },
                 {(long)ModulatorAndDemodulatorRegisters.Status2, new DoubleWordRegister(this)
                     .WithValueField(0, 8, FieldMode.Read, name: "CHPWRACCUMUX")
@@ -2773,7 +2810,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithValueField(7, 3, FieldMode.Read, name: "DSASTATE")
                     .WithValueField(10, 5, FieldMode.Read, name: "LRBLESTATE")
                     .WithValueField(15, 5, FieldMode.Read, name: "NBBLESTATE")
-                    .WithValueField(20, 4, FieldMode.Read, name: "ANTDIVSTATE")
+                    .WithValueField(20, 4, FieldMode.Read, valueProviderCallback: _ => (uint)MODEM_GetAntDivState(), name: "ANTDIVSTATE")
                     .WithReservedBits(24, 8)
                 },
                 {(long)ModulatorAndDemodulatorRegisters.FrequencyOffsetEstimate, new DoubleWordRegister(this)
@@ -2802,12 +2839,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 },
                 {(long)ModulatorAndDemodulatorRegisters.Control3, new DoubleWordRegister(this, 0x00008000)
                     .WithFlag(0, name: "PRSDINEN")
-                    .WithValueField(1, 2, name: "TIMINGBASESGAIN")
+                    .WithValueField(1, 2, out MODEM_timingBasesGain, name: "TIMINGBASESGAIN")
                     .WithFlag(3, name: "DEVMULBCW")
                     .WithReservedBits(4, 3)
                     .WithFlag(7, name: "RAMTESTEN")
-                    .WithValueField(8, 3, name: "ANTDIVMODE")
-                    .WithFlag(11, name: "ANTDIVREPEATDIS")
+                    .WithEnumField<DoubleWordRegister, MODEM_AntDivMode>(8, 3, out MODEM_antDivMode, writeCallback: (_, __) => MODEM_AntDivModeChanged(), name: "ANTDIVMODE")
+                    .WithFlag(11, out MODEM_antDivRepeatDisable, name: "ANTDIVREPEATDIS")
                     .WithValueField(12, 2, name: "TSAMPMODE")
                     .WithValueField(14, 2, name: "TSAMPDEL")
                     .WithValueField(16, 16, name: "TSAMPLIM")
@@ -2833,7 +2870,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(1, name: "BRCALEN")
                     .WithValueField(2, 2, name: "BRCALMODE")
                     .WithValueField(4, 2, name: "BRCALAVG")
-                    .WithValueField(6, 3, name: "DETDEL")
+                    .WithValueField(6, 3, out MODEM_detectionDelay, name: "DETDEL")
                     .WithFlag(9, name: "TDEDGE")
                     .WithFlag(10, name: "TREDGE")
                     .WithFlag(11, name: "DSSSCTD")
@@ -2887,14 +2924,14 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 },
                 {(long)ModulatorAndDemodulatorRegisters.Timing, new DoubleWordRegister(this)
                     .WithValueField(0, 8, name: "TIMTHRESH")
-                    .WithValueField(8, 4, name: "TIMINGBASES")
-                    .WithValueField(12, 4, name: "ADDTIMSEQ")
+                    .WithValueField(8, 4, out MODEM_timingBases, name: "TIMINGBASES")
+                    .WithValueField(12, 4, out MODEM_additionalTimingSequences, name: "ADDTIMSEQ")
                     .WithFlag(16, name: "TIMSEQINVEN")
                     .WithFlag(17, name: "TIMSEQSYNC")
                     .WithValueField(18, 3, name: "FDM0THRESH")
                     .WithValueField(21, 4, name: "OFFSUBNUM")
                     .WithValueField(25, 4, name: "OFFSUBDEN")
-                    .WithFlag(29, name: "TSAGCDEL")
+                    .WithFlag(29, out MODEM_timingSearchAgcDelay, name: "TSAGCDEL")
                     .WithValueField(30, 2, name: "FASTRESYNC")
                 },
                 {(long)ModulatorAndDemodulatorRegisters.DirectSequenceSpreadSpectrumSymbol0, new DoubleWordRegister(this)
@@ -4192,7 +4229,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithWriteCallback((_, __) => PROTIMER_HandleChangedParams())
                 },
                 {(long)ProtocolTimerRegisters.LatchedWrapCounterValue, new DoubleWordRegister(this)
-                    .WithValueField(0, 32, name: "LWRAPCNT")
+                    .WithValueField(0, 32, FieldMode.Read, name: "LWRAPCNT")
                 },
                 {(long)ProtocolTimerRegisters.PreCounterTopAdjustValue, new DoubleWordRegister(this)
                     .WithValueField(0, 16, name: "PRECNTTOPADJ")
@@ -4536,7 +4573,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithFlag(23, out RAC_sequencerInDeepSleep, FieldMode.Read, name: "SEQSLEEPDEEP")
                     .WithEnumField<DoubleWordRegister, RAC_RadioState>(24, 4, FieldMode.Read, valueProviderCallback: _ => RAC_currentRadioState, name: "STATE")
                     .WithFlag(28, out RAC_sequencerActive, FieldMode.Read, name: "SEQACTIVE")
-                    .WithFlag(29, name: "DEMODENS")
+                    .WithFlag(29, FieldMode.Read, name: "DEMODENS")
                     .WithFlag(30, FieldMode.Read, valueProviderCallback: _ => RAC_TxEnable, name: "TXENS")
                     .WithFlag(31, FieldMode.Read, valueProviderCallback: _ => RAC_RxEnable, name: "RXENS")
                 },
@@ -4601,7 +4638,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                             RAC_forceStateActive.Value = true;
                         }, name: "FORCESTATE")
                     .WithReservedBits(4, 28)
-                    .WithChangeCallback((_, __) => RAC_UpdateRadioStateMachine())
+                    .WithWriteCallback((_, __) => RAC_UpdateRadioStateMachine())
                 },
                 {(long)RadioControllerRegisters.Em1pControlAndStatus, new DoubleWordRegister(this)
                     .WithFlag(0, out RAC_em1pRadioSwControl, name: "RADIOEM1PMODE")
@@ -4620,8 +4657,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 {(long)RadioControllerRegisters.InterruptFlags, new DoubleWordRegister(this)
                     .WithFlag(0, out RAC_radioStateChangeInterrupt, name: "STATECHANGEIF")
                     .WithFlag(1, out RAC_stimerCompareEventInterrupt, name: "STIMCMPEVIF")
-                    .WithFlag(2, name: "SEQLOCKUPIF")
-                    .WithFlag(3, name: "SEQRESETREQIF")
+                    .WithFlag(2, out RAC_sequencerLockupInterrupt, name: "SEQLOCKUPIF")
+                    .WithFlag(3, out RAC_sequencerResetRequestInterrupt, name: "SEQRESETREQIF")
                     .WithReservedBits(4, 12)
                     .WithValueField(16, 8, out RAC_mainCoreSeqInterrupts, name: "SEQIF")
                     .WithReservedBits(24, 8)
@@ -4630,8 +4667,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 {(long)RadioControllerRegisters.InterruptEnable, new DoubleWordRegister(this)
                     .WithFlag(0, out RAC_radioStateChangeInterruptEnable, name: "STATECHANGEIEN")
                     .WithFlag(1, out RAC_stimerCompareEventInterruptEnable, name: "STIMCMPEVIEN")
-                    .WithFlag(2, name: "SEQLOCKUPIEN")
-                    .WithFlag(3, name: "SEQRESETREQIEN")
+                    .WithFlag(2, out RAC_sequencerLockupInterruptEnable, name: "SEQLOCKUPIEN")
+                    .WithFlag(3, out RAC_sequencerResetRequestInterruptEnable, name: "SEQRESETREQIEN")
                     .WithReservedBits(4, 12)
                     .WithValueField(16, 8, out RAC_mainCoreSeqInterruptsEnable, name: "SEQIEN")
                     .WithReservedBits(24, 8)
@@ -5513,24 +5550,24 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(1, 31)
                 },
                 {(long)FrameControllerRegisters.Status, new DoubleWordRegister(this)
-                    .WithValueField(0, 5, name: "SNIFFDCOUNT")
+                    .WithValueField(0, 5, FieldMode.Read, name: "SNIFFDCOUNT")
                     .WithFlag(5, out FRC_activeTransmitFrameDescriptor, FieldMode.Read, name: "ACTIVETXFCD")
                     .WithFlag(6, out FRC_activeReceiveFrameDescriptor, FieldMode.Read, name: "ACTIVERXFCD")
-                    .WithFlag(7, name: "SNIFFDFRAME")
+                    .WithFlag(7, FieldMode.Read, name: "SNIFFDFRAME")
                     .WithFlag(8, out FRC_rxRawBlocked, FieldMode.Read, name: "RXRAWBLOCKED")
                     .WithFlag(9, FieldMode.Read, valueProviderCallback: _ => FRC_frameOk, name: "FRAMEOK")
                     .WithFlag(10, FieldMode.Read, valueProviderCallback: _ => FRC_rxAbortInProgress, name: "RXABORTINPROGRESS")
-                    .WithFlag(11, name: "TXWORD")
-                    .WithFlag(12, name: "RXWORD")
-                    .WithFlag(13, name: "CONVPAUSED")
-                    .WithFlag(14, name: "TXSUBFRAMEPAUSED")
-                    .WithFlag(15, name: "INTERLEAVEREADPAUSED")
-                    .WithFlag(16, name: "INTERLEAVEWRITEPAUSED")
-                    .WithFlag(17, name: "FRAMEDETPAUSED")
+                    .WithFlag(11, FieldMode.Read, name: "TXWORD")
+                    .WithFlag(12, FieldMode.Read, name: "RXWORD")
+                    .WithFlag(13, FieldMode.Read, name: "CONVPAUSED")
+                    .WithFlag(14, FieldMode.Read, name: "TXSUBFRAMEPAUSED")
+                    .WithFlag(15, FieldMode.Read, name: "INTERLEAVEREADPAUSED")
+                    .WithFlag(16, FieldMode.Read, name: "INTERLEAVEWRITEPAUSED")
+                    .WithFlag(17, FieldMode.Read, name: "FRAMEDETPAUSED")
                     .WithFlag(18, FieldMode.Read, valueProviderCallback: _ => FRC_frameLengthError, name: "FRAMELENGTHERROR")
-                    .WithFlag(19, name: "DEMODERROR")
-                    .WithValueField(20, 5, out FRC_fsmState, name: "FSMSTATE")
-                    .WithFlag(25, name: "RXWCNTMATCHPAUSED")
+                    .WithFlag(19, FieldMode.Read, name: "DEMODERROR")
+                    .WithValueField(20, 5, out FRC_fsmState, FieldMode.Read, name: "FSMSTATE")
+                    .WithFlag(25, FieldMode.Read, name: "RXWCNTMATCHPAUSED")
                     .WithFlag(26, FieldMode.Read, valueProviderCallback: _ => FRC_crcErrorTolerated, name: "CRCERRORTOLERATED")
                     .WithReservedBits(27, 5)
                 },
@@ -6231,11 +6268,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     .WithReservedBits(1, 31)
                 },
                 {(long)SynthesizerRegisters.Frequency, new DoubleWordRegister(this)
-                    .WithValueField(0, 28, out SYNTH_frequency, writeCallback: (_, __) => TryAcquireOnAirFrames(), name: "FREQ")
+                    .WithValueField(0, 28, out SYNTH_frequency, writeCallback: (_, __) => SYNTH_AcquireAfterRetune(), name: "FREQ")
                     .WithReservedBits(28, 4)
                 },
                 {(long)SynthesizerRegisters.FrequencyDivisionControl, new DoubleWordRegister(this, 0x001)
-                    .WithEnumField<DoubleWordRegister, SYNTH_LoDivFreqCtrl>(0, 9, out SYNTH_loDivFreqCtrl, writeCallback: (_, __) => TryAcquireOnAirFrames(), name: "LODIVFREQCTRL")
+                    .WithEnumField<DoubleWordRegister, SYNTH_LoDivFreqCtrl>(0, 9, out SYNTH_loDivFreqCtrl, writeCallback: (_, __) => SYNTH_AcquireAfterRetune(), name: "LODIVFREQCTRL")
                     .WithReservedBits(9, 23)
                 },
                 // RAIL writes the protocol's logical channel index here (e.g. 11..26 for 802.15.4).
@@ -6604,6 +6641,30 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     "TryReceiveFrame: no TX signature found for sender although a TX start time was resolved");
             }
 
+            // A frame that starts while an antenna diversity window is already open only partially covers that
+            // window, so it is not detected in it. It stays in the interference queue and is picked up at the
+            // start of the next window on its channel.
+            if(MODEM_antDivArmed && !rxStartedMidPacket)
+            {
+                this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Deferring to the next antenna diversity window: at {0} on channel {1} ({2})",
+                         GetTime(), LogicalChannel, SYNTH_GetRfFrequencyString());
+                return;
+            }
+
+            // The medium picks receivers by their channel when the frame is sent. While hopping, this receiver's own
+            // time can already be past a hop away from that channel, in which case it is not listening to the frame.
+            if(MODEM_antDivArmed)
+            {
+                foreach(var packet in InterferenceQueue.GetLivePackets(currentTime))
+                {
+                    if(packet.Sender == sender && packet.Channel != Channel)
+                    {
+                        this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "Dropping (receiver is no longer on the frame channel)");
+                        return;
+                    }
+                }
+            }
+
             // No reception is in progress. Drop frames whose PHY we cannot decode (the medium only matched
             // carrier frequency). With no RX to corrupt there is nothing to flag as a collision; we simply
             // cannot lock onto a PHY we are not configured for. The sync word is still checked later by the
@@ -6628,7 +6689,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
             {
                 double elapsedAfterChainUs = Math.Max(0, txRxSimulatorDelayUs - txChainDelayUs);
                 double remainingPreambleUs = Math.Max(0, preambleUs - elapsedAfterChainUs);
-                double minHeardPreambleUs = preambleUs * MODEM_MinimumHeardPreambleFraction;
+                // While hopping, a frame is detected by a window that starts on its channel with the whole window
+                // still inside the preamble.
+                double minHeardPreambleUs = MODEM_antDivArmed
+                    ? Math.Min(preambleUs, MODEM_antDivWindowUs)
+                    : preambleUs * MODEM_MinimumHeardPreambleFraction;
                 if(remainingPreambleUs < minHeardPreambleUs)
                 {
                     this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info,
@@ -6793,7 +6858,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 // syncs at quantum boundaries, the sender's entry can go stale while this receiver is still 
                 // in the RX process, so the RSSI snapshot reads below the CCA threshold mid-frame. 
                 // Gating CCA on the internal Rx state restores the "RX in progress => busy" invariant.
-                AGC_cca.Value = (AGC_RssiIntegerPartAdjusted < (sbyte)AGC_ccaThreshold.Value)
+                AGC_cca.Value = (AGC_RssiIntegerPartAdjusted < AGC_CcaThresholdDbm)
                                 && (RAC_internalRxState == RAC_InternalRxState.Idle);
             }
 
@@ -7424,13 +7489,19 @@ namespace Antmicro.Renode.Peripherals.Wireless
             return Convert.ToUInt64((timeUs * (double)PROTIMER_GetPreCntOverflowFrequency()) / (double)MicrosecondFrequency);
         }
 
-        private uint MODEM_GetDataRate()
+        private double MODEM_GetBaudrate()
         {
             double numerator = MODEM_txBaudrateNumerator.Value * 1.0;
             double denominator = MODEM_txBaudrateDenominator.Value * 1.0;
             double ratio = numerator / denominator;
-            double txBaudrate = (double)HfxoFrequency /  (8.0 * ratio);
-            double chipsPerSymbol = MODEM_dsssLength.Value + 1;
+            return (double)HfxoFrequency /  (8.0 * ratio);
+        }
+
+        private uint MODEM_GetDataRate()
+        {
+            double txBaudrate = MODEM_GetBaudrate();
+            // DSSSLEN only spreads symbols when the symbol coding is DSSS. NRZ/FSK paths use one chip per symbol.
+            double chipsPerSymbol = (MODEM_symbolCoding.Value == MODEM_SymbolCoding.Dsss) ? MODEM_dsssLength.Value + 1 : 1.0;
             double symbolsPerBit = 1.0;
             uint dsssShiftedSymbols = 0;
 
@@ -7438,7 +7509,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
             // Case statement selecting brdiv to be brdiva + 1 or brdivb + 1 from control1 register.
             // The condition to make distinction upon is based on Modem_rateSelectMode also in control1.
             // May need to find a way to identify whether data is header or payload and there is one situation where the brdiv can switch per symbol.
-            // In ocelot radio calculator they do not do this:
+            // In the radio calculator they do not do this:
             // double txBaudrate = (double)HfxoFrequency /  (8.0 * ratio * brdiv);
 
             // Find shifted symbols
@@ -7506,6 +7577,180 @@ namespace Antmicro.Renode.Peripherals.Wireless
                      txBaudrate, chipsPerSymbol, symbolsPerBit, txBitrate);
 
             return (uint)txBitrate;
+        }
+
+        // Frame detection window of the timing search, in microseconds, or 0 when the PHY has no window.
+        // TIMINGBASES == 0 is Frame Detection Mode 0 (sync word sliding window): no DEMODRXREQ, so there is no
+        // antenna diversity. ADDTIMSEQ != 0 is mode 2, which no current PHY uses; it is treated like mode 1.
+        // Mode 1 is a fixed window of TIMINGBASES x 2^TIMINGBASESGAIN symbols.
+        private double MODEM_GetTimingWindowUs()
+        {
+            var bases = MODEM_timingBases.Value;
+            if(bases == 0)
+            {
+                this.Log(LogLevel.Info, "MODEM frame detection mode 0 (TIMINGBASES = 0): no timing window, antenna diversity does not hop");
+                return 0;
+            }
+            if(MODEM_additionalTimingSequences.Value != 0)
+            {
+                this.Log(LogLevel.Warning, "MODEM frame detection mode 2 (ADDTIMSEQ = {0}) is not modeled, using the TIMINGBASES window", MODEM_additionalTimingSequences.Value);
+            }
+            if(MODEM_timingSearchAgcDelay.Value)
+            {
+                this.Log(LogLevel.Warning, "MODEM TSAGCDEL is set, the AGC delay before the timing search is not modeled");
+            }
+
+            var baudrate = MODEM_GetBaudrate();
+            if(double.IsInfinity(baudrate) || double.IsNaN(baudrate) || baudrate <= 0)
+            {
+                return 0;
+            }
+
+            // A DSSS symbol is a whole spreading code, otherwise it is BASEBITS + 1 bauds
+            var bauds = MODEM_symbolCoding.Value == MODEM_SymbolCoding.Dsss ? MODEM_dsssLength.Value + 1 : MODEM_baseBits.Value + 1;
+            var symbolUs = bauds * 1000000.0 / baudrate;
+            return bases * (double)(1UL << (int)MODEM_timingBasesGain.Value) * symbolUs;
+        }
+
+        // Select-First antenna diversity: while the radio is in RX search, the antenna switches every time a
+        // timing window ends without a detection, and each switch restarts detection. A detection holds the
+        // antenna for the rest of the frame. ANT0 and ANT1 are exposed to the PRS, which is how the RX channel
+        // switching chain of RAIL follows the antenna. ANTDIVREPEATDIS is only latched: it disables the repeated
+        // measurement of the first antenna in the Select-Best algorithm, and has no effect on Select-First.
+        private void MODEM_AntDivUpdate()
+        {
+            var shouldRun = MODEM_antDivMode != null
+                && MODEM_antDivMode.Value == MODEM_AntDivMode.AntSelFirst
+                && RAC_currentRadioState == RAC_RadioState.RxSearch;
+            if(!shouldRun)
+            {
+                MODEM_AntDivStop();
+                return;
+            }
+            if(MODEM_antDivArmed)
+            {
+                return;
+            }
+
+            var windowUs = MODEM_GetTimingWindowUs();
+            if(windowUs <= 0)
+            {
+                return;
+            }
+
+            MODEM_antDivArmed = true;
+            MODEM_antDivFirstWindow = true;
+            // The first window after RX search starts is extended by DETDEL windows
+            MODEM_antDivWindowUs = windowUs * (1 + MODEM_detectionDelay.Value);
+            this.Log(LogLevel.Info, "MODEM antenna diversity Select-First armed at {0}: window={1}us (TIMINGBASES={2} gain={3} DETDEL={4}) first window={5}us, repeat {6}",
+                     GetTime(), windowUs, MODEM_timingBases.Value, MODEM_timingBasesGain.Value, MODEM_detectionDelay.Value, MODEM_antDivWindowUs,
+                     MODEM_antDivRepeatDisable.Value ? "disabled" : "enabled");
+            MODEM_AntDivStartDwell(MODEM_antDivWindowUs);
+        }
+
+        private void MODEM_AntDivStop()
+        {
+            if(!MODEM_antDivArmed)
+            {
+                return;
+            }
+            this.Log(LogLevel.Noisy, "MODEM antenna diversity Select-First stopped at {0}", GetTime());
+            MODEM_antDivArmed = false;
+            MODEM_antDivFirstWindow = false;
+            antDivTimer.Enabled = false;
+        }
+
+        private void MODEM_AntDivStartDwell(double windowUs)
+        {
+            antDivTimer.Enabled = false;
+            antDivTimer.Limit = (ulong)Math.Max(1.0, Math.Round(windowUs));
+            antDivTimer.Enabled = true;
+        }
+
+        private void MODEM_AntDivTimerLimitReached()
+        {
+            machine.ClockSource.ExecuteInLock(delegate
+            {
+                if(!MODEM_antDivArmed)
+                {
+                    return;
+                }
+
+                var windowUs = MODEM_GetTimingWindowUs();
+                MODEM_antDivFirstWindow = false;
+                MODEM_antDivWindowUs = windowUs;
+                if(windowUs <= 0)
+                {
+                    MODEM_AntDivStop();
+                    return;
+                }
+
+                if(RAC_internalRxState != RAC_InternalRxState.Idle)
+                {
+                    // Timing was detected: the antenna, and with it the channel, is held until the frame is over
+                    this.Log(LogLevel.Noisy, "MODEM antenna {0} held at {1}", MODEM_antennaSelected, GetTime());
+                    MODEM_AntDivStartDwell(windowUs);
+                    return;
+                }
+
+                // No detection in this window: switch to the other antenna. The PRS edges run the chain that
+                // retunes the radio synchronously, so the radio is on the new channel when the call returns and
+                // the new window opens right after it. Retune writes in the chain do not acquire frames
+                // themselves (see SYNTH_AcquireAfterRetune), the acquisition below does it once for the window.
+                MODEM_SelectAntenna(1 - MODEM_antennaSelected);
+                MODEM_AntDivStartDwell(windowUs);
+                TryAcquireOnAirFrames();
+            });
+        }
+
+        // Writing ANTDIVMODE resets the FSM. The fixed modes drive the antenna directly.
+        private void MODEM_AntDivModeChanged()
+        {
+            MODEM_AntDivStop();
+            switch(MODEM_antDivMode.Value)
+            {
+            case MODEM_AntDivMode.Antenna0:
+                MODEM_SelectAntenna(0);
+                break;
+            case MODEM_AntDivMode.Antenna1:
+                MODEM_SelectAntenna(1);
+                break;
+            case MODEM_AntDivMode.AntSelFirst:
+                break;
+            default:
+                this.Log(LogLevel.Warning, "MODEM ANTDIVMODE {0} is not modeled", MODEM_antDivMode.Value);
+                break;
+            }
+            MODEM_AntDivUpdate();
+        }
+
+        private MODEM_AntDivState MODEM_GetAntDivState()
+        {
+            switch(MODEM_antDivMode.Value)
+            {
+            case MODEM_AntDivMode.Antenna0:
+            case MODEM_AntDivMode.Antenna1:
+                return MODEM_AntDivState.Manual;
+            case MODEM_AntDivMode.AntSelFirst:
+                break;
+            default:
+                return MODEM_AntDivState.Idle;
+            }
+
+            var antenna1 = MODEM_antennaSelected == 1;
+            if(RAC_currentRadioState == RAC_RadioState.RxFrame || (MODEM_antDivArmed && RAC_internalRxState != RAC_InternalRxState.Idle))
+            {
+                return antenna1 ? MODEM_AntDivState.TimDetAnt1 : MODEM_AntDivState.TimDetAnt0;
+            }
+            if(!MODEM_antDivArmed)
+            {
+                return MODEM_AntDivState.Idle;
+            }
+            if(MODEM_antDivFirstWindow)
+            {
+                return antenna1 ? MODEM_AntDivState.FirstAnt1 : MODEM_AntDivState.FirstAnt0;
+            }
+            return antenna1 ? MODEM_AntDivState.TimSearchAnt1 : MODEM_AntDivState.TimSearchAnt0;
         }
 
         // Register-derived PHY signature used for over-the-air sensing/decoding compatibility.
@@ -7806,7 +8051,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 AGC_rssiValidInterrupt.Value = true;
                 AGC_seqRssiValidInterrupt.Value = true;
             }
-            if(AGC_RssiIntegerPartAdjusted < (int)AGC_ccaThreshold.Value)
+            if(AGC_RssiIntegerPartAdjusted < AGC_CcaThresholdDbm)
             {
                 AGC_ccaInterrupt.Value = true;
                 AGC_seqCcaInterrupt.Value = true;
@@ -7817,12 +8062,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 AGC_seqCcaNotDetectedInterrupt.Value = true;
             }
 
-            if(AGC_RssiIntegerPartAdjusted > (int)AGC_rssiHighThreshold.Value)
+            if(AGC_RssiIntegerPartAdjusted > AGC_RssiHighThresholdDbm)
             {
                 AGC_rssiHighInterrupt.Value = true;
                 AGC_seqRssiHighInterrupt.Value = true;
             }
-            else if(AGC_RssiIntegerPartAdjusted < (int)AGC_rssiLowThreshold.Value)
+            else if(AGC_RssiIntegerPartAdjusted < AGC_RssiLowThresholdDbm)
             {
                 AGC_rssiLowInterrupt.Value = true;
                 AGC_seqRssiLowInterrupt.Value = true;
@@ -8213,6 +8458,16 @@ namespace Antmicro.Renode.Peripherals.Wireless
             UpdateInterrupts();
         }
 
+        private uint FRC_ReverseBitsInByte(byte value)
+        {
+            uint reversed = 0;
+            for(var bit = 0; bit < 8; ++bit)
+            {
+                reversed = (reversed << 1) | (uint)((value >> bit) & 1);
+            }
+            return reversed;
+        }
+
         // Decodes the dynamic frame length: the extracted field is shifted right by DFLSHIFT, masked to DFLBITS
         // bits and then compensated by DFLOFFSET, a signed 4-bit two's complement value. The result must lie
         // within [MINLENGTH, MAXLENGTH]; a negative result is always an error. An invalid length sets
@@ -8222,15 +8477,34 @@ namespace Antmicro.Renode.Peripherals.Wireless
             switch(FRC_dynamicFrameLengthMode.Value)
             {
             case FRC_DynamicFrameLengthMode.SingleByte:
-            case FRC_DynamicFrameLengthMode.DualByteLSBFirst:
+            case FRC_DynamicFrameLengthMode.SingleByteMSB:
+                if(FRC_dynamicFrameLengthBitOrder.Value == FRC_DynamicFrameLengthBitOrder.Reverse)
+                {
+                    frameLength = FRC_ReverseBitsInByte((byte)frameLength);
+                }
                 break;
+            case FRC_DynamicFrameLengthMode.DualByteLSBFirst:
+            case FRC_DynamicFrameLengthMode.DualByteMSBFirst:
+                if(FRC_dynamicFrameLengthBitOrder.Value == FRC_DynamicFrameLengthBitOrder.Reverse)
+                {
+                    // Reversal applies to each length byte during the byte copy, before any byte swap.
+                    frameLength = ((uint)FRC_ReverseBitsInByte((byte)(frameLength >> 8)) << 8)
+                                  | FRC_ReverseBitsInByte((byte)frameLength);
+                }
+                break;
+            default:
+                this.Log(LogLevel.Error, "Invalid DFL mode.");
+                return false;
+            }
+
+            switch(FRC_dynamicFrameLengthMode.Value)
+            {
             case FRC_DynamicFrameLengthMode.SingleByteMSB:
             case FRC_DynamicFrameLengthMode.DualByteMSBFirst:
                 frameLength = (frameLength >> 8) | ((frameLength & 0xFF) << 8);
                 break;
             default:
-                this.Log(LogLevel.Error, "Invalid DFL mode.");
-                return false;
+                break;
             }
             frameLength >>= (byte)FRC_dynamicFrameLengthBitShift.Value;
             frameLength &= (1u << (byte)FRC_dynamicFrameLengthBits.Value) - 1;
@@ -8889,9 +9163,37 @@ namespace Antmicro.Renode.Peripherals.Wireless
             return false;
         }
 
+        // A frame that cannot be assembled aborts the transmit operation: a dynamic frame length decoding error
+        // sets TXABORTED and a buffer underflow sets TXUF. The FRC then ends TX as it does at the end of a frame.
+        // The end of TX is deferred to the TX timer so that it does not re-enter the RSM from the TX state entry.
+        private void RAC_AbortTransmit()
+        {
+            if(!FRC_txUnderflowInterrupt.Value)
+            {
+                FRC_txAbortedInterrupt.Value = true;
+                FRC_seqTxAbortedInterrupt.Value = true;
+            }
+            FRC_frameOk = false;
+            // TransmitFrame() is skipped, so consume TXEN here: otherwise the TxDone below would take Tx2Tx.
+            RAC_TxEnable = false;
+            RAC_txAbortPending = true;
+            txTimer.Frequency = PROTIMER_GetPreCntOverflowFrequency();
+            // The FRC only reaches the length field once the preamble and the sync word are on air.
+            var abortDelayUs = MODEM_GetTxChainDelayUs() + MODEM_GetPreambleOverTheAirTimeUs() + MODEM_GetSyncWordOverTheAirTimeUs();
+            txTimer.Limit = Math.Max(1UL, PROTIMER_UsToPreCntOverflowTicks(abortDelayUs));
+            txTimer.Enabled = true;
+        }
+
         private void RAC_TxTimerLimitReached()
         {
             txTimer.Enabled = false;
+
+            if(RAC_txAbortPending)
+            {
+                RAC_txAbortPending = false;
+                RAC_UpdateRadioStateMachine(RAC_RadioStateMachineSignal.TxDone);
+                return;
+            }
 
             // Normal TX completion: the whole frame went on air. Retain the queue entry briefly (stale) so a
             // receiver whose deferred TryReceiveFrame runs just after we finished can still resolve us.
@@ -9006,6 +9308,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
             machine.ClockSource.ExecuteInLock(delegate
             {
                 txTimer.Enabled = false;
+                RAC_txAbortPending = false;
                 if(RAC_internalTxState != RAC_InternalTxState.Idle)
                 {
                     InterferenceQueue.Remove(this, transmissionCompleted);
@@ -9209,6 +9512,15 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 // and setting the PRSFORCETXSEL, both in RAC_CTRL.
                 else if(signal == RAC_RadioStateMachineSignal.ForceTx /* TODO: || (PRSFORCETX && PRSFORCETXSEL)*/)
                 {
+                    // FORCETX is itself a TXEN source. TXEN is latched here without the TxEnable edge signal, as the FORCETX
+                    // transition below already takes the RSM out of its current state. This is what lets the RSM go on to TX
+                    // from TXWARM or TX2TX instead of powering down. TXEN stays blocked while FORCEDISABLE is asserted.
+                    if(!RAC_forceDisable.Value)
+                    {
+                        RAC_txEnable = true;
+                        RAC_txEnableFromForceTx = true;
+                    }
+
                     if(RAC_currentRadioState == RAC_RadioState.Tx)
                     {
                         RAC_ClearOngoingTx();
@@ -9216,6 +9528,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     }
                     else
                     {
+                        // FORCETX takes over regardless of current activity, so any ongoing reception is dropped.
+                        RAC_ClearOngoingRx();
                         RAC_ChangeRadioState(RAC_RadioState.TxWarm);
                     }
                 }
@@ -9474,6 +9788,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     this.Log(LogBasicRadioActivityAsError ? LogLevel.Error : LogLevel.Info, "RSM Update at {0}, signal:{1} seqTimer={2} channel={3} ({4}), transition: {5}->{6} (TX={7} RX={8}) Lbt={9}",
                              GetTime(), signal, seqTimer.Value, LogicalChannel, MODEM_GetPhySignature(), previousState, RAC_currentRadioState, RAC_internalTxState, RAC_internalRxState, PROTIMER_listenBeforeTalkState);
 
+                    RAC_radioStateChangeInterrupt.Value = true;
                     RAC_seqRadioStateChangeInterrupt.Value = true;
 
                     // On a state transition, the STimer is always restarted from 0
@@ -9499,6 +9814,8 @@ namespace Antmicro.Renode.Peripherals.Wireless
                         RAC_seqStateRxSearchInterrupt.Value = true;
                         MODEM_demodulatorState.Value = MODEM_DemodulatorState.PreambleSearch;
                         FRC_UpdateRawMode();
+                        // The first antenna diversity window opens as RX search starts, before frames are picked up
+                        MODEM_AntDivUpdate();
                         TryAcquireOnAirFrames();
                         break;
                     case RAC_RadioState.RxFrame:
@@ -9526,7 +9843,14 @@ namespace Antmicro.Renode.Peripherals.Wireless
                         // can transition from RX_SEARCH to RX_FRAME immediately. 
                         // We use timers to properly time the completion of the transmission process.
                         var frame = FRC_AssembleFrame();
-                        TransmitFrame(frame);
+                        if(frame.Length == 0)
+                        {
+                            RAC_AbortTransmit();
+                        }
+                        else
+                        {
+                            TransmitFrame(frame);
+                        }
                         break;
                     case RAC_RadioState.TxPoweringDown:
                         RAC_seqStateTxPoweringDownInterrupt.Value = true;
@@ -9548,6 +9872,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
                     if(RAC_currentRadioState != RAC_RadioState.RxSearch && RAC_currentRadioState != RAC_RadioState.RxFrame)
                     {
                         MODEM_demodulatorState.Value = MODEM_DemodulatorState.Off;
+                    }
+
+                    // Antenna diversity only hops during RX search
+                    if(RAC_currentRadioState != RAC_RadioState.RxSearch)
+                    {
+                        MODEM_AntDivUpdate();
                     }
 
                     AGC_UpdateRssiState();
@@ -9619,6 +9949,17 @@ namespace Antmicro.Renode.Peripherals.Wireless
             }
         }
 
+        // While antenna diversity hops, a retune does not accept a frame by itself: the hop timer does it
+        // once the new dwell has started, when the whole retune sequence is done.
+        private void SYNTH_AcquireAfterRetune()
+        {
+            if(MODEM_antDivArmed)
+            {
+                return;
+            }
+            TryAcquireOnAirFrames();
+        }
+
         private ulong HfxoFrequency
         {
             get
@@ -9672,6 +10013,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 value &= !RAC_forceDisable.Value;
                 var risingEdge = value && !RAC_txEnable;
                 RAC_txEnable = value;
+                if(!value)
+                {
+                    RAC_txEnableFromForceTx = false;
+                }
 
                 if(risingEdge)
                 {
@@ -9680,9 +10025,18 @@ namespace Antmicro.Renode.Peripherals.Wireless
             }
         }
 
+        // Bit 0: txafterframe
+        // Bit 1: ptimer_txreq_rxsuppress
+        // Bit 2: ptimer_txreq
+        // Bit 3: spi_txen
+        // Bit 4: forcetx
+        // Bit 5: cmd_txoncca
+        // Bit 6: prstxen
+        // Bit 7: cmd_txen
+        // Only the forcetx source is modeled for now.
         private uint RAC_TxEnableMask
         {
-            get => 0;
+            get => (RAC_txEnable && RAC_txEnableFromForceTx) ? 0x10U : 0U;
             set
             {
                 // TODO
@@ -9894,6 +10248,15 @@ namespace Antmicro.Renode.Peripherals.Wireless
         }
 
         private sbyte AGC_RssiIntegerPartAdjusted => (sbyte)(AGC_RssiIntegerPart + AGC_RssiWrapCompensationOffsetDbm);
+
+        // CCATHRSH, RSSIHIGHTHRSH and RSSILOWTHRSH are 8-bit values in dB that are compared with
+        // RSSIINT, which is a signed 8-bit value. Reading them as unsigned would turn a negative
+        // threshold (e.g. -80 dB = 0xB0) into a large positive one.
+        private sbyte AGC_CcaThresholdDbm => unchecked((sbyte)AGC_ccaThreshold.Value);
+
+        private sbyte AGC_RssiHighThresholdDbm => unchecked((sbyte)AGC_rssiHighThreshold.Value);
+
+        private sbyte AGC_RssiLowThresholdDbm => unchecked((sbyte)AGC_rssiLowThreshold.Value);
 
         private sbyte AGC_RssiIntegerPart { get; set; }
 
@@ -10116,12 +10479,18 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField MODEM_txPreambleSentInterrupt;
         private IFlagRegisterField MODEM_txSyncSentInterrupt;
         private IFlagRegisterField MODEM_txFrameSentInterrupt;
-        private bool MODEM_txRampingDoneInterrupt = true;
         private IFlagRegisterField MODEM_rxFrameWithSyncWord0DetectedInterruptEnable;
         private IFlagRegisterField MODEM_rxPreambleLostInterruptEnable;
         private IFlagRegisterField MODEM_seqTxFrameSentInterrupt;
         private IEnumRegisterField<MODEM_DemodulatorState> MODEM_demodulatorState;
         private IFlagRegisterField MODEM_seqTxPreambleSentInterrupt;
+        private IEnumRegisterField<MODEM_AntDivMode> MODEM_antDivMode;
+        private IFlagRegisterField MODEM_antDivRepeatDisable;
+        private IValueRegisterField MODEM_timingBasesGain;
+        private IValueRegisterField MODEM_detectionDelay;
+        private IValueRegisterField MODEM_timingBases;
+        private IValueRegisterField MODEM_additionalTimingSequences;
+        private IFlagRegisterField MODEM_timingSearchAgcDelay;
         private IFlagRegisterField MODEM_syncData;
         private IFlagRegisterField MODEM_txSync;
         private IFlagRegisterField MODEM_dualSync;
@@ -10160,6 +10529,11 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IValueRegisterField MODEM_rampRate2;
         private IValueRegisterField MODEM_rampRate1;
         private IFlagRegisterField MODEM_seqTxSyncSentInterrupt;
+        private int MODEM_antennaSelected;
+        private bool MODEM_antDivArmed;
+        private bool MODEM_antDivFirstWindow;
+        private double MODEM_antDivWindowUs;
+        private bool MODEM_txRampingDoneInterrupt = true;
 
         private IFlagRegisterField AGC_rssiDoneInterrupt;
         private IFlagRegisterField AGC_ccaInterrupt;
@@ -10329,6 +10703,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField RAC_seqStateRx2TxInterruptEnable;
         private IFlagRegisterField RAC_seqStateTxInterruptEnable;
         private bool RAC_txEnable;
+        private bool RAC_txEnableFromForceTx;
         private ushort RAC_seqTimerLimit = 0xFFFF;
         private bool RAC_20DbmSupport = false;
         private bool RAC_10DbmSupport = false;
@@ -10377,6 +10752,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField RAC_seqRadioStateChangeInterrupt;
         private IFlagRegisterField RAC_stimerCompareEventInterruptEnable;
         private IFlagRegisterField RAC_radioStateChangeInterruptEnable;
+        private IFlagRegisterField RAC_sequencerLockupInterrupt;
+        private IFlagRegisterField RAC_sequencerLockupInterruptEnable;
+        private IFlagRegisterField RAC_sequencerResetRequestInterrupt;
+        private IFlagRegisterField RAC_sequencerResetRequestInterruptEnable;
         private IFlagRegisterField RAC_seqPrsEventInterrupt;
         private IFlagRegisterField RAC_stimerCompareEventInterrupt;
         private IFlagRegisterField RAC_radioStateChangeInterrupt;
@@ -10389,6 +10768,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField RAC_em1pMcuDisableSwRequest;
         private bool RAC_sequencerInWfi;
         private bool RAC_sequencerResetPending;
+        private bool RAC_txAbortPending;
         private IFlagRegisterField RAC_txAfterRx;
         private IValueRegisterField RAC_mainCoreSeqInterruptsEnable;
         private IValueRegisterField RAC_softwareIrq;
@@ -10414,6 +10794,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private readonly LimitTimer txTimer;
         private readonly LimitTimer rxTimer;
         private readonly LimitTimer rxWarmSettleTimer;
+        private readonly LimitTimer antDivTimer;
         private readonly DoubleWordRegisterCollection automaticGainControlRegistersCollection;
         private readonly DoubleWordRegisterCollection cyclicRedundancyCheckRegistersCollection;
         private readonly DoubleWordRegisterCollection frameControllerRegistersCollection;
@@ -10524,6 +10905,28 @@ namespace Antmicro.Renode.Peripherals.Wireless
             ClearChannelAssessmentMeasurementCompletedChannelBusy = 26,
             TimeoutCounter0MatchListenBeforeTalk = 27,
             InternalTrigger = 28,
+        }
+
+        public enum MODEM_AntDivMode
+        {
+            Antenna0 = 0,
+            Antenna1 = 1,
+            AntSelFirst = 2,
+            AntSelCorr = 3,
+            AntSelRssi = 4,
+            PhDemodAntDiv = 5,
+        }
+
+        public enum MODEM_AntDivState
+        {
+            Idle = 0,
+            FirstAnt0 = 1,
+            FirstAnt1 = 2,
+            TimSearchAnt0 = 3,
+            TimSearchAnt1 = 4,
+            TimDetAnt0 = 5,
+            TimDetAnt1 = 6,
+            Manual = 0xF,
         }
 
         public enum MODEM_DemodulatorState
