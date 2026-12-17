@@ -58,6 +58,9 @@ namespace Antmicro.Renode.Utilities
                 {
                     Monitor.Enter(gate);
                 }
+
+                // Reuse the waiter only after this thread has consumed its signal.
+                waitersPool.Enqueue(waiter);
             }
 
             this.Trace($"Waiting for '{reason}' finished.");
@@ -157,7 +160,6 @@ namespace Antmicro.Renode.Utilities
         {
             var waiter = waiters.Dequeue();
             waiter.Signal();
-            waitersPool.Enqueue(waiter);
         }
 
         private readonly object gate;
@@ -167,22 +169,68 @@ namespace Antmicro.Renode.Utilities
 
         private class Waiter
         {
-            public Waiter()
-            {
-                semaphore = new(0, 1);
-            }
-
             public void Wait()
             {
-                semaphore.Wait();
+                var spinner = new SpinWait();
+                while(!Volatile.Read(ref signaled) && !spinner.NextSpinWillYield)
+                {
+                    spinner.SpinOnce();
+                }
+
+                if(Environment.ProcessorCount > 1 && !Volatile.Read(ref signaled))
+                {
+                    TryExtendedSpin();
+                }
+
+                lock(sync)
+                {
+                    while(!signaled)
+                    {
+                        Monitor.Wait(sync);
+                    }
+
+                    signaled = false;
+                }
             }
 
             public void Signal()
             {
-                semaphore.Release();
+                lock(sync)
+                {
+                    signaled = true;
+                    Monitor.Pulse(sync);
+                }
             }
 
-            private readonly SemaphoreSlim semaphore;
+            private void TryExtendedSpin()
+            {
+                // Skip spinning during backoff.
+                if(waitsUntilProbe > 0)
+                {
+                    waitsUntilProbe--;
+                    return;
+                }
+
+                // Poll without yielding.
+                for(var i = 0; i < ExtendedSpinChecks && !Volatile.Read(ref signaled); i++)
+                {
+                    Thread.SpinWait(SpinsPerCheck);
+                }
+
+                // Back off if the signal is late.
+                if(!Volatile.Read(ref signaled))
+                {
+                    waitsUntilProbe = ExtendedSpinBackoff;
+                }
+            }
+
+            private bool signaled;
+            private int waitsUntilProbe;
+            private readonly object sync = new();
+
+            private const int ExtendedSpinChecks = 32;
+            private const int SpinsPerCheck = 64;
+            private const int ExtendedSpinBackoff = 15;
         }
     }
 }
